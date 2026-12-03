@@ -17,6 +17,8 @@ OTHER_CSV = f"{DATA}/other_data.csv"
 # can be changed in this block without touching any script.
 # The sample table is a TSV (its text fields contain commas): read it with quote = "" / QUOTE_NONE
 SAMPLE_DATA_FILTERED = f"{DATA}/sample_data_filtered.tsv"
+# it has the column `strategy` (AMPLICON / WGS, from the MicrobeAtlas run table RUNINFO), a fixed effect in every model of the scripts 1-6
+RUNINFO = f"{DATA}/microbeatlas/runinfo_soilCurated_OTU97_nextMAPrelease.tsv"
 SAMPLE_ACCESSIONS = f"{DATA}/sample_accessions.txt"
 DATA_POINTS = f"{DATA}/points.csv"
 LOWLAND_SETS = f"{DATA}/lowland_sets.csv"          # one row per sample: group + the lowland replicates (rep_01 ... rep_20)
@@ -24,6 +26,11 @@ LOWLAND_SETS = f"{DATA}/lowland_sets.csv"          # one row per sample: group +
 # raw BIOM and the filtered one
 RAW_BIOM = f"{DATA}/microbeatlas/otuTable_soilCurated_OTU97_nextMAPrelease.biom"
 FILTERED_BIOM = f"{DATA}/microbeatlas/otuTable_soilCurated_OTU97_nextMAPrelease_filtered.biom"
+# 90% OTUs (replace the genus / family aggregation of the 97% OTUs in scripts 4 and 5: every read is in a 90% OTU): the gzipped table is
+# unpacked (temporary file) and subset to the same samples as the 97% one
+RAW_BIOM_90_GZ = f"{DATA}/microbeatlas/otuTable_soilCurated_OTU90_nextMAPrelease.biom.gz"
+RAW_BIOM_90 = f"{DATA}/microbeatlas/otuTable_soilCurated_OTU90_nextMAPrelease.biom"
+FILTERED_BIOM_90 = f"{DATA}/microbeatlas/otuTable_soilCurated_OTU90_nextMAPrelease_filtered.biom"
 
 ALL_DATA_CSV = f"{RESULTS}/all_sampled_data.csv"
 
@@ -62,13 +69,13 @@ rule analysis_step_3:
         Rscript scripts/3_distance_decay.R {input.table} {input.biom} {params.out_folder}
         """
 
-# Script 4: variation partitioning of the alpine microbiome (composition and alpha diversity) between the environment (climate + soil + terrain,
+# Script 4: variation partitioning of the alpine microbiome (composition of the 90% OTUs) between the environment (climate + soil + terrain,
 # all_sampled_data.csv) and geography; needs the soil download through all_sampled_data.csv
 rule analysis_step_4:
     input:
         table=SAMPLE_DATA_FILTERED,
         env=ALL_DATA_CSV,
-        biom=FILTERED_BIOM
+        biom=FILTERED_BIOM_90
     output:
         DONE_4
     conda:
@@ -81,12 +88,13 @@ rule analysis_step_4:
         """
 
 
-# Script 5: taxonomy (family level) and differential abundance alpine vs lowland (GAMs on CLR abundances); needs the taxonomy file in data/microbeatlas
+# Script 5: differential abundance of the 90% OTUs, alpine vs lowland (GAMs on CLR abundances), on their taxonomic tree; needs the taxonomy file in
+# data/microbeatlas (the lineage of a 90% OTU comes from its 97% OTUs)
 rule analysis_step_5:
     input:
         table=SAMPLE_DATA_FILTERED,
         env=ALL_DATA_CSV,
-        biom=FILTERED_BIOM,
+        biom=FILTERED_BIOM_90,
         step4=DONE_4                                   # panel C reads the envfit results of step 4
     output:
         DONE_5
@@ -151,8 +159,10 @@ rule analysis_step_2:
         Rscript scripts/2_alpha_beta_elevation_latitude.R {input.table} {input.env} {input.biom} {params.out_folder}
         """
 
-# The R script writes both outputs: the sample table (TSV) and the list of accessions to keep
+# The R script writes both outputs: the sample table (TSV, with the sequencing strategy of every sample) and the list of accessions to keep
 rule prepare_microbeatlas_data:
+    input:
+        runinfo=RUNINFO     # the column Strategy (AMPLICON / WGS) -> the column `strategy` of the sample table
     output:
         table=SAMPLE_DATA_FILTERED,
         accessions=SAMPLE_ACCESSIONS
@@ -173,6 +183,32 @@ rule filter_biom:
         samples = SAMPLE_ACCESSIONS
     output:
         FILTERED_BIOM
+    conda:
+        "envs/biom_filter/environment.yml"
+    shell:
+        """
+        biom subset-table -i {input.biom} -a sample -s {input.samples} -o {output}
+        """
+
+
+# The 90% OTU table is gzipped: unpack it (a temporary file, deleted once the filtered table exists)
+rule gunzip_biom_90:
+    input:
+        RAW_BIOM_90_GZ
+    output:
+        temp(RAW_BIOM_90)
+    shell:
+        """
+        gunzip -c {input} > {output}
+        """
+
+# Subset the 90% OTU table to the same samples as the 97% one (same accession list)
+rule filter_biom_90:
+    input:
+        biom = RAW_BIOM_90,
+        samples = SAMPLE_ACCESSIONS
+    output:
+        FILTERED_BIOM_90
     conda:
         "envs/biom_filter/environment.yml"
     shell:

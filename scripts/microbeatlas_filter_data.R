@@ -32,6 +32,10 @@ library(vegan)
 #                      column for the random effects of the analyses (samples of one cluster are not independent). A location shared by more than
 #                      MAX_PROJECTS_PER_LOCATION BioProjects (a city / country centroid) does not link them, and a cluster holding more than
 #                      MAX_CLUSTER_SHARE (5%) of all samples (a chain of links) is split back into BioProject clusters.
+#   strategy           sequencing strategy of the sample's run (v2026-12-03): AMPLICON (16S amplicon) or WGS (16S reads of a shotgun metagenome), from
+#                      the column Strategy of <data_folder>/microbeatlas/runinfo_soilCurated_OTU97_nextMAPrelease.tsv; a fixed effect in every model of
+#                      the analysis scripts 1-6. The key column of the run table is found automatically (the column that matches the most of
+#                      Accessions / Reads_acc / Sample_acc; the log says which); several runs -> the most frequent strategy; no run -> UNKNOWN.
 #   If the filtered TSV already exists (FORCE_RERUN = FALSE) and lacks these columns, only they are computed and added to it.
 # Also dropped: samples whose GPT_Geotext contains one of EXCLUDE_GEOTEXT (agriculture / agricultural / crop; case-insensitive, anywhere
 #   in the text), in the full pipeline and, if the TSV already exists, in that table too (its accession list is rewritten).
@@ -42,7 +46,7 @@ library(vegan)
 #          <data_folder>/sample_accessions.txt, unless tsv_out /
 #          accessions_out are given.
 # =============================================================================
-message(">>> microbeatlas_filter_data.R v2026-10-22a (sample table as TSV + accession list; + bioproject, perialpine_alpine, cluster_id; GPT_Geotext filter; perialpine polygons repaired) <<<")
+message(">>> microbeatlas_filter_data.R v2026-12-03a (sample table as TSV + accession list; + bioproject, perialpine_alpine, cluster_id, strategy; GPT_Geotext filter; perialpine polygons repaired) <<<")
 args <- commandArgs(trailingOnly = TRUE)
 # Snakemake passes the data folder as the first argument; fall back to the default path when run by hand
 data_folder = if (length(args) >= 1) as.character(args[1]) else "/home/renku/work/epfl-altshuler/GlobalAlpineSoilMicrobiome/data"
@@ -394,6 +398,31 @@ add_perialpine <- function(tab, alpine_sf = NULL, km = PERIALPINE_KM) {
   tab
 }
 
+# ---- Sequencing strategy (AMPLICON / WGS) of every sample, from the MicrobeAtlas run table ------------------------------------------------
+runinfo_path <- file.path(data_folder, "microbeatlas/runinfo_soilCurated_OTU97_nextMAPrelease.tsv")
+add_strategy <- function(tab, run_file = runinfo_path, min_match = 0.5) {
+  if ("strategy" %in% names(tab) && !FORCE_RERUN) return(tab)
+  if (!file.exists(run_file)) { message("WARNING: ", run_file, " not found: no column 'strategy' (the analyses will NOT be adjusted for the sequencing strategy)"); return(tab) }
+  run <- read.delim(run_file, quote = "", comment.char = "", stringsAsFactors = FALSE, check.names = FALSE, fill = TRUE, colClasses = "character")
+  scol <- names(run)[tolower(names(run)) == "strategy"]
+  if (!length(scol)) stop("the run table has no column 'Strategy'; its columns: ", paste(names(run), collapse = ", "))
+  scol <- scol[1]; tab_keys <- intersect(c("Accessions", "Reads_acc", "Sample_acc"), names(tab)); best <- NULL
+  for (rc in setdiff(names(run), scol)) { v <- trimws(run[[rc]]); if (!any(nzchar(v))) next
+    for (tk in tab_keys) { share <- mean(trimws(as.character(tab[[tk]])) %in% v); if (is.null(best) || share > best$share) best <- list(rc = rc, tk = tk, share = share) } }
+  if (is.null(best) || best$share < min_match) stop(sprintf("no column of the run table matches the samples (best: %s vs %s, %.1f%%)", best$rc, best$tk, 100 * best$share))
+  message(sprintf("Strategy: run-table column '%s' = sample-table column '%s' (%.1f%% of the samples found)", best$rc, best$tk, 100 * best$share))
+  key <- trimws(run[[best$rc]]); val <- toupper(trimws(run[[scol]])); val[is.na(val) | !nzchar(val) | val == "NA"] <- NA; ok <- nzchar(key) & !is.na(val)
+  per_key <- tapply(val[ok], key[ok], function(z) { t <- sort(table(z), decreasing = TRUE); c(names(t)[1], length(t)) })
+  lab <- vapply(per_key, `[`, "", 1); n_lev <- as.integer(vapply(per_key, `[`, "", 2))
+  if (any(n_lev > 1)) message(sprintf("  %d keys have runs of different strategies: the most frequent is used", sum(n_lev > 1)))
+  s <- unname(lab[trimws(as.character(tab[[best$tk]]))]); s[is.na(s)] <- "UNKNOWN"; tab$strategy <- s
+  grp <- if ("perialpine_alpine" %in% names(tab)) tab$perialpine_alpine else if ("Alpine" %in% names(tab)) tab$Alpine else rep("all", nrow(tab))
+  message("Strategy by group (samples):"); print(table(group = grp, strategy = tab$strategy, useNA = "ifany"))
+  other <- setdiff(unique(s), c("AMPLICON", "WGS", "UNKNOWN")); if (length(other)) message("  NOTE: other strategies: ", paste(other, collapse = ", "))
+  if (mean(s == "UNKNOWN") > 0.05) message(sprintf("  WARNING: %.1f%% of the samples have no strategy (UNKNOWN)", 100 * mean(s == "UNKNOWN")))
+  tab
+}
+
 biom_path <- file.path(data_folder, "microbeatlas/otuTable_soilCurated_OTU97_nextMAPrelease.biom")
 alpine_shp <- file.path(data_folder, "global_alpine_30m_v1_1/global_alpine_30m_v1_1.shp")
 
@@ -406,7 +435,7 @@ alpine_shp <- file.path(data_folder, "global_alpine_30m_v1_1/global_alpine_30m_v
 if (!FORCE_RERUN && file.exists(tsv_out)) {
   
   # ---------------------------------------------------------------- ACCESSION LIST ONLY
-  message(tsv_out, " already exists: not recomputing it; only dropping samples by GPT_Geotext, adding missing columns (bioproject, cluster_id, perialpine_alpine) and writing the accession list.")
+  message(tsv_out, " already exists: not recomputing it; only dropping samples by GPT_Geotext, adding missing columns (bioproject, cluster_id, perialpine_alpine, strategy) and writing the accession list.")
   tab <- read_tsv_table(tsv_out)
   stopifnot("column 'Accessions' not found in the table" = "Accessions" %in% names(tab))
   cols_before <- names(tab); n_before <- nrow(tab)
@@ -415,6 +444,7 @@ if (!FORCE_RERUN && file.exists(tsv_out)) {
   tab <- add_bioproject(tab)
   tab <- add_cluster_id(tab)
   tab <- add_perialpine(tab)
+  tab <- add_strategy(tab)
   pa_changed <- !is.null(pa_before) && !identical(pa_before, as.character(tab$perialpine_alpine))
   if (nrow(tab) != n_before || !identical(names(tab), cols_before) || pa_changed) {
     write_tsv_safe(tab, tsv_out)
@@ -556,6 +586,9 @@ if (!FORCE_RERUN && file.exists(tsv_out)) {
 
   # one cluster id per group of samples that share a BioProject or a location (the grouping column of the random effects)
   sample_env_filtered_alpha <- add_cluster_id(sample_env_filtered_alpha)
+
+  # sequencing strategy (AMPLICON / WGS) from the run table
+  sample_env_filtered_alpha <- add_strategy(sample_env_filtered_alpha)
 
   # Sample table: TSV, no quoting (text fields contain commas but no tabs)
   write_tsv_safe(sample_env_filtered_alpha, tsv_out)

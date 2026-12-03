@@ -9,8 +9,10 @@
 #   D (bottom left)     : richness and Shannon vs the proportion of unmapped reads (GAM, per group)
 #   E (bottom right)    : alpine-vs-lowland difference in richness and Shannon with and without
 #                         adjusting for the unmapped proportion: does it explain the discrepancy?
+#   All GAMs (B, D, E) have the SEQUENCING STRATEGY (AMPLICON / WGS, column `strategy`) as a fixed effect; B and D show the curves of the most
+#   frequent strategy, E compares every alpine sample with itself as lowland (same strategy). C (raw distributions) is not adjusted.
 #
-# Input : <data_folder>/sample_data_filtered.tsv  (from microbeatlas_filter_data.R)
+# Input : <data_folder>/sample_data_filtered.tsv  (microbeatlas_filter_data.R; with the column `strategy`)
 # Output: <out_folder>/fig1_alpha_overview.png, model reports, test tables, panel objects
 # Usage : Rscript 1_alpha_overview.R [sample_table] [out_folder]
 #         Snakemake passes the exact paths (all file names are defined in the Snakefile only)
@@ -97,6 +99,26 @@ cluster_sites <- function(lat, lon, radius_m) {
   id
 }
 
+
+# ---- Sequencing strategy: a FIXED EFFECT in every model ------------------------------------------------------------------------------------------
+# The column `strategy` of the sample table (written by microbeatlas_filter_data.R from the MicrobeAtlas run table): AMPLICON (16S amplicon sequencing) or
+# WGS (16S reads of shotgun metagenomes); samples without a run are UNKNOWN. The most frequent level is the reference: curves are drawn for it, and
+# alpine is compared with lowland at the same strategy. A model whose data hold a single level leaves the term out. For pairs of samples, the
+# pair of strategies (e.g. "AMPLICON x WGS") is the fixed effect.
+strategy_of <- function(tab) {
+  if (!"strategy" %in% names(tab)) {
+    message("WARNING: the sample table has no column 'strategy' (written by microbeatlas_filter_data.R): the models are NOT adjusted for the sequencing strategy")
+    return(factor(rep("UNKNOWN", nrow(tab))))
+  }
+  s <- toupper(trimws(as.character(tab$strategy))); s[is.na(s) | !nzchar(s) | s == "NA"] <- "UNKNOWN"
+  factor(s, levels = names(sort(table(s), decreasing = TRUE)))
+}
+strategy_rhs <- function(f) if (nlevels(droplevels(factor(f))) > 1) "+ strategy" else ""
+strategy_pair <- function(a, b) { a <- as.character(a); b <- as.character(b); ifelse(a <= b, paste(a, b, sep = " x "), paste(b, a, sep = " x ")) }
+strategy_table <- function(group, strategy, what = "samples") {
+  tb <- table(group, strategy); message(sprintf("Sequencing strategy (%s): %s", what, paste(vapply(rownames(tb), function(g) sprintf("%s %s", g, paste(sprintf("%s %d (%.0f%%)", colnames(tb), tb[g, ], 100 * tb[g, ] / max(sum(tb[g, ]), 1)), collapse = ", ")), ""), collapse = " | ")))
+}
+
 ## ---- 1. Data -------------------------------------------------------------------
 # The sample table is a TSV without quoting (its text fields contain commas): read it with quote = "" so that
 # a stray double quote cannot swallow the following lines; fill = FALSE makes a misaligned row an error.
@@ -119,7 +141,8 @@ d <- raw %>%
     log10_reads   = log10(reads),
     richness      = alpha_n_otus,
     shannon       = alpha_shannon,
-    unmapped_prop = unmapped_raw_counts / total_raw_counts
+    unmapped_prop = unmapped_raw_counts / total_raw_counts,
+    strategy      = strategy_of(raw)
   ) %>%
   filter(is.finite(lon), is.finite(lat), abs(lon) <= 180, abs(lat) <= 90,
          is.finite(reads), reads > 0, is.finite(richness), !is.na(Alpine))
@@ -127,6 +150,7 @@ d$AlpineO <- factor(d$Alpine, levels = c("Lowland", "Alpine"), ordered = TRUE)  
 
 n_grp <- table(d$Alpine)
 message(sprintf("%d samples: %d lowland, %d alpine", nrow(d), n_grp["Lowland"], n_grp["Alpine"]))
+strategy_table(d$Alpine, d$strategy)
 grp_labels <- setNames(sprintf("%s (n = %s)", names(n_grp), format(as.integer(n_grp), big.mark = ",", trim = TRUE)),
                        names(n_grp))
 fmt_p <- function(p) ifelse(p < 1e-4, "< 0.0001", sprintf("= %.4f", p))
@@ -175,6 +199,7 @@ for (g in levels(dm$Alpine)) {
   }
 }
 dm <- dm[keep_rows, ]
+dm$strategy <- droplevels(dm$strategy); str_ref <- levels(dm$strategy)[1]               # the reference strategy: the curves of B and D are drawn for it
 use_re <- isTRUE(CFG$cluster_re)
 re_rhs <- ""; re_labels <- character(0)
 if (use_re) {
@@ -208,7 +233,7 @@ resp_lab <- c(richness = "Observed OTUs", shannon = "Shannon index")
 sm1 <- function(v, by = NULL) sprintf("s(%s, bs = '%s', k = %d%s)", v, CFG$bs_smooth, CFG$k_smooth,
                                       if (is.null(by)) "" else paste0(", by = ", by))
 base_rhs <- paste("Alpine +", sm1("log10_reads"), "+", sm1("log10_reads", "AlpineO"),
-                  sprintf("+ s(lat, lon, bs = 'sos', k = %d)", CFG$k_space), re_rhs)
+                  sprintf("+ s(lat, lon, bs = 'sos', k = %d)", CFG$k_space), re_rhs, strategy_rhs(dm$strategy))
 rhs_u <- c(m0  = base_rhs,                                                    # space + depth
            m1  = paste(base_rhs, "+", sm1("unmapped_prop")),                  # + unmapped (common)
            m1g = paste(base_rhs, "+", sm1("unmapped_prop"),                   # + unmapped (per group)
@@ -229,6 +254,12 @@ writeLines(unlist(lapply(names(fits_u), function(k)
   c(paste0("==== ", k, ": ", strsplit(k, "__")[[1]][1], " ~ ", rhs_u[[strsplit(k, "__")[[1]][2]]]),
     capture.output(print(summary(fits_u[[k]]))), "", capture.output(print(k.check(fits_u[[k]]))), ""))),
   file.path(out_folder, "fig1_gam_summaries.txt"))
+
+# the effect of the sequencing strategy in every model (relative to the reference strategy, on the response scale: % difference)
+strat_tab <- bind_rows(lapply(names(fits_u), function(k) { pt <- summary(fits_u[[k]])$p.table; i <- grep("^strategy", rownames(pt)); if (!length(i)) return(NULL)
+  data.frame(model = k, level = sub("^strategy", "", rownames(pt)[i]), reference = str_ref, beta = pt[i, 1], se = pt[i, 2], pct = 100 * (exp(pt[i, 1]) - 1), p = pt[i, ncol(pt)]) }))
+if (nrow(strat_tab)) { write.csv(strat_tab, file.path(out_folder, "fig1_strategy_effect.csv"), row.names = FALSE)
+  for (i in which(grepl("__m0$", strat_tab$model))) message(sprintf("  strategy effect (%s): %s vs %s %+.0f%% (p %s)", sub("__m0$", "", strat_tab$model[i]), strat_tab$level[i], str_ref, strat_tab$pct[i], format.pval(strat_tab$p[i], digits = 2))) }
 
 # tests of alpine vs lowland: level (parametric term) and curve shape (difference smooth)
 gam_tests <- function(m, term = "log10_reads") {
@@ -252,6 +283,7 @@ grid_depth <- bind_rows(lapply(levels(dm$Alpine), function(a) {
 }))
 grid_depth$lat <- median(dm$lat); grid_depth$lon <- median(dm$lon)    # spatial term is excluded
 grid_depth$re_cluster <- factor(levels(dm$re_cluster)[1], levels = levels(dm$re_cluster))                  # no cluster effect either
+grid_depth$strategy <- factor(str_ref, levels = levels(dm$strategy))                                         # the reference strategy
 pr <- predict(m0, grid_depth, type = "link", se.fit = TRUE, exclude = excl_for(m0),
               newdata.guaranteed = TRUE, discrete = FALSE)
 li <- family(m0)$linkinv
@@ -277,7 +309,7 @@ pB <- ggplot() +
   (if (CFG$log_y) scale_y_log10(breaks = c(10, 30, 100, 300, 1000, 3000)) else NULL) +
   coord_cartesian(xlim = c(900, CFG$depth_xmax), ylim = quantile(dm$richness, c(0.001, 0.999))) +
   labs(tag = "B", x = "Sequencing depth (mapped reads)", y = "Observed OTUs",
-       subtitle = "GAM fit (95% CI), adjusted for space") +
+       subtitle = sprintf("GAM fit (95%% CI), adjusted for space and sequencing strategy (%s)", tolower(str_ref))) +
   theme_fig
 
 ## ---- 5. Panel C: boxplots and Wilcoxon tests ------------------------------------------------
@@ -335,7 +367,8 @@ pred_unm <- function(resp) {
                      AlpineO = factor(a, levels = levels(dm$Alpine), ordered = TRUE),
                      unmapped_prop = seq(quantile(x, .01), quantile(x, .99), length.out = 100),
                      log10_reads = median(dm$log10_reads), lat = median(dm$lat), lon = median(dm$lon),
-                     re_cluster = factor(levels(dm$re_cluster)[1], levels = levels(dm$re_cluster)))
+                     re_cluster = factor(levels(dm$re_cluster)[1], levels = levels(dm$re_cluster)),
+                     strategy = factor(str_ref, levels = levels(dm$strategy)))
     p <- predict(m, nd, type = "link", se.fit = TRUE, exclude = excl_for(m), newdata.guaranteed = TRUE, discrete = FALSE)
     li <- family(m)$linkinv
     data.frame(response = resp_lab[[resp]], Alpine = nd$Alpine, x = nd$unmapped_prop,
@@ -364,7 +397,7 @@ pD <- ggplot(pu, aes(x, fit, colour = Alpine)) +
   scale_colour_manual(values = CFG$cols, name = NULL) +
   scale_fill_manual(values = CFG$cols, guide = "none") +
   labs(tag = "D", x = "Unmapped reads (proportion)", y = "Predicted value",
-       subtitle = "GAM fits (95% CI), adjusted for space and depth") +
+       subtitle = sprintf("GAM fits (95%% CI), adjusted for space, depth and strategy (%s)", tolower(str_ref))) +
   theme_fig
 
 ## ---- 7. Panel E: does the unmapped proportion explain the alpine-lowland difference? ---------------------
@@ -382,8 +415,8 @@ write.csv(coef_tab, file.path(out_folder, "fig1_panelE_alpine_coefficients.csv")
 write.csv(unm_tests, file.path(out_folder, "fig1_panelD_unmapped_group_difference.csv"), row.names = FALSE)
 
 # (b) Plotted: effect STANDARDISED over the alpine samples. For every alpine sample, the model
-#     prediction with its own (alpine) status vs the same sample (same depth, unmapped proportion
-#     and location) treated as lowland, averaged on the log scale. This stays valid when the two
+#     prediction with its own (alpine) status vs the same sample (same depth, unmapped proportion,
+#     location and sequencing strategy) treated as lowland, averaged on the log scale. This stays valid when the two
 #     groups have different curves, which the single Alpine coefficient does not.
 alpine_att <- function(m) {
   nd1 <- dm[dm$Alpine == "Alpine", ]

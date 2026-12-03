@@ -38,7 +38,8 @@
 #   * Bray-Curtis (relative abundances) and Jaccard (presence/absence after rarefaction to rare_depth reads), computed
 #     only for the drawn pairs from sparse matrices (checked against vegan::vegdist in TEST_MODE).
 #   * ONE ordinary LINEAR REGRESSION per metric and model on the dissimilarity itself (effects in units of dissimilarity) and on the pairs of
-#     ALL replicates: an intercept and one slope per pair type, linear nuisance terms for the differences in depth and unmapped
+#     ALL replicates: an intercept and one slope per pair type, the pair of SEQUENCING STRATEGIES (e.g. AMPLICON x WGS) as a fixed effect,
+#     linear nuisance terms for the differences in depth and unmapped
 #     proportion. (A beta regression does not converge with the pile of dissimilarities at exactly 1.)
 #       elev: elevation difference + log10 geographic distance      -> elevation ACCOUNTING FOR SPACE (distance is a covariate, not drawn)
 #       lat : latitude difference + elevation difference            -> latitude ACCOUNTING FOR ELEVATION
@@ -88,6 +89,9 @@ suppressPackageStartupMessages({
   library(vegan)
   library(grid)
 })
+
+# SEQUENCING STRATEGY (AMPLICON / WGS, column `strategy` of the sample table, written by microbeatlas_filter_data.R): a fixed effect in every model (alpha GAMs,
+# Supplementary Figure 3, the pair regressions); curves are drawn for the most frequent strategy (pairs: the most frequent pair of strategies).
 
 ## ---- 0. Switches, folders, configuration ------------------------------------------
 RUN_ALPHA <- TRUE    # part A (alpha diversity GAMs)
@@ -274,6 +278,26 @@ assemble_fig <- function(file, rows, leg, caption, width, height, row_heights = 
   popViewport(); dev.off()
 }
 
+
+# ---- Sequencing strategy: a FIXED EFFECT in every model ------------------------------------------------------------------------------------------
+# The column `strategy` of the sample table (written by microbeatlas_filter_data.R from the MicrobeAtlas run table): AMPLICON (16S amplicon sequencing) or
+# WGS (16S reads of shotgun metagenomes); samples without a run are UNKNOWN. The most frequent level is the reference: curves are drawn for it, and
+# alpine is compared with lowland at the same strategy. A model whose data hold a single level leaves the term out. For pairs of samples, the
+# pair of strategies (e.g. "AMPLICON x WGS") is the fixed effect.
+strategy_of <- function(tab) {
+  if (!"strategy" %in% names(tab)) {
+    message("WARNING: the sample table has no column 'strategy' (written by microbeatlas_filter_data.R): the models are NOT adjusted for the sequencing strategy")
+    return(factor(rep("UNKNOWN", nrow(tab))))
+  }
+  s <- toupper(trimws(as.character(tab$strategy))); s[is.na(s) | !nzchar(s) | s == "NA"] <- "UNKNOWN"
+  factor(s, levels = names(sort(table(s), decreasing = TRUE)))
+}
+strategy_rhs <- function(f) if (nlevels(droplevels(factor(f))) > 1) "+ strategy" else ""
+strategy_pair <- function(a, b) { a <- as.character(a); b <- as.character(b); ifelse(a <= b, paste(a, b, sep = " x "), paste(b, a, sep = " x ")) }
+strategy_table <- function(group, strategy, what = "samples") {
+  tb <- table(group, strategy); message(sprintf("Sequencing strategy (%s): %s", what, paste(vapply(rownames(tb), function(g) sprintf("%s %s", g, paste(sprintf("%s %d (%.0f%%)", colnames(tb), tb[g, ], 100 * tb[g, ] / max(sum(tb[g, ]), 1)), collapse = ", ")), ""), collapse = " | ")))
+}
+
 ## ---- 1. Data (shared by both parts) -----------------------------------------------------------------------
 # The sample table is a TSV without quoting (its text fields contain commas): read it with quote = "" so that
 # a stray double quote cannot swallow the following lines; fill = FALSE makes a misaligned row an error.
@@ -298,6 +322,8 @@ env <- data.frame(.env_id = env[[CFG$env_id]], .elev_m = env[[CFG$env_elev]], en
 env <- env[!duplicated(env$.env_id), ]
 raw <- dplyr::left_join(raw, env, by = setNames(".env_id", CFG$alpha_id))
 message(sprintf("Elevation joined for %d / %d rows", sum(is.finite(raw$.elev_m)), nrow(raw)))
+raw$.strategy <- as.character(strategy_of(raw))
+strategy_table(raw$Alpine, raw$.strategy, "all samples of the table")
 
 
 
@@ -350,6 +376,8 @@ for (g in levels(d$Alpine)) {
   }
 }
 d <- d[keep_rows, ]
+d$strategy <- strategy_of(data.frame(strategy = d$.strategy)); str_ref <- levels(d$strategy)[1]      # factor, most frequent level first (= the reference)
+strategy_table(d$Alpine, d$strategy, "samples of the alpha models")
 use_re <- isTRUE(CFG$cluster_re)
 re_rhs <- ""; re_labels <- character(0)
 if (use_re) {
@@ -402,7 +430,7 @@ resp_lab <- c(richness = "Observed OTUs", shannon = "Shannon index", pielou = "P
               unmapped = "Unmapped reads (proportion)")
 
 base_rhs <- paste("Alpine +", sm1("log10_reads"), "+", sm1("elevation"), "+", sm1("elevation", "AlpineO"),
-                  "+", sm1("glat"), "+", sm1("glat", "AlpineO"), re_rhs)
+                  "+", sm1("glat"), "+", sm1("glat", "AlpineO"), re_rhs, strategy_rhs(d$strategy))
 unm_rhs   <- paste("+", sm1("unmapped_prop"), "+", sm1("unmapped_prop", "AlpineO"))   # curves differ by group (script 1)
 space_rhs <- sprintf("+ s(lat, lon, bs = 'sos', k = %d)", CFG$k_space)
 specs <- c(net       = paste(base_rhs, unm_rhs, space_rhs),   # MAIN
@@ -437,6 +465,10 @@ for (resp in names(families)) {
   }
 }
 saveRDS(fits, fits_file)
+strat_tab <- bind_rows(lapply(names(fits), function(k) { pt <- summary(fits[[k]])$p.table; i <- grep("^strategy", rownames(pt)); if (!length(i)) return(NULL)
+  data.frame(model = k, level = sub("^strategy", "", rownames(pt)[i]), reference = str_ref, estimate_link = pt[i, 1], se = pt[i, 2], p = pt[i, ncol(pt)]) }))
+if (nrow(strat_tab)) { write.csv(strat_tab, out_a("strategy_effect.csv"), row.names = FALSE)
+  message("Strategy effect (link scale, net models): ", paste(sprintf("%s %s %+.2f (p %s)", sub("__net$", "", strat_tab$model), strat_tab$level, strat_tab$estimate_link, format.pval(strat_tab$p, digits = 2))[grepl("__net$", strat_tab$model)], collapse = "; ")) }
 # how strong is the clustering of samples? standard deviation of the cluster random intercept (link scale)
 if (use_re) {
   re_sd <- bind_rows(lapply(names(fits), function(nm) {
@@ -544,7 +576,7 @@ predict_gradient <- function(m, var) {
                      AlpineO = factor(a, levels = levels(d$Alpine), ordered = TRUE),
                      elevation = median(sub$elevation), glat = median(sub$glat),
                      log10_reads = median(d$log10_reads), unmapped_prop = median(sub$unmapped_prop),
-                     lat = median(sub$lat), lon = median(sub$lon))
+                     lat = median(sub$lat), lon = median(sub$lon), strategy = factor(str_ref, levels = levels(d$strategy)))
     nd <- nd[rep(1, 100), ]
     nd[[var]] <- seq(quantile(sub[[var]], .01), quantile(sub[[var]], .99), length.out = 100)
     p <- predict(m, nd, type = "link", se.fit = TRUE, exclude = excl, newdata.guaranteed = TRUE, discrete = FALSE)
@@ -644,7 +676,7 @@ assemble_fig(file.path(out_folder, "figS2_unmapped_gradients.png"), list(list(pS
              get_legend(pS2A),
              paste("Supplementary Figure 2. Proportion of reads that could not be mapped to the reference OTUs along",
                    "elevation (A) and latitude (B), alpine vs lowland. Beta-regression GAM partial effects adjusted for",
-                   "sequencing depth; solid = net of space (95% CI), dashed = no spatial term; stars = test that the alpine",
+                   "sequencing depth and sequencing strategy; solid = net of space (95% CI), dashed = no spatial term; stars = test that the alpine",
                    "gradient differs in shape from the lowland one (net model; *** p < 0.001, ** p < 0.01, * p < 0.05, ns)."),
              10, 4.8)
 
@@ -653,8 +685,8 @@ assemble_fig(file.path(out_folder, "figS2_unmapped_gradients.png"), list(list(pS
 # an alpine-specific one (difference surface), for the unmapped proportion at the median sequencing depth.
 # No elevation / latitude terms here: the surface is the regional pattern itself.
 m_sp_formula <- as.formula(sprintf(paste("unmapped ~ Alpine + %s + s(lat, lon, bs = 'sos', k = %d)",
-                                           "+ s(lat, lon, bs = 'sos', by = AlpineO, k = %d) %s"),
-                                     sm1("log10_reads"), CFG$k_space, CFG$k_space_alpine, re_rhs))
+                                           "+ s(lat, lon, bs = 'sos', by = AlpineO, k = %d) %s %s"),
+                                     sm1("log10_reads"), CFG$k_space, CFG$k_space_alpine, re_rhs, strategy_rhs(d$strategy)))
 strip_f <- function(f) gsub("\\s+", "", paste(deparse(f), collapse = ""))
 m_sp_file <- out_a("figS3_model.rds")
 m_sp <- if (REUSE_FITS && file.exists(m_sp_file)) readRDS(m_sp_file) else NULL
@@ -688,6 +720,7 @@ grp_fit <- bind_rows(lapply(levels(d$Alpine), function(g) {
   nd$AlpineO <- factor(g, levels = levels(d$Alpine), ordered = TRUE)
   nd$log10_reads <- median(d$log10_reads)
   nd$re_cluster <- factor(levels(d$re_cluster)[1], levels = levels(d$re_cluster))             # no cluster random effect on the map
+  nd$strategy <- factor(str_ref, levels = levels(d$strategy))                                 # the reference strategy
   nd$fit <- as.numeric(predict(m_sp, nd, type = "response", newdata.guaranteed = TRUE, discrete = FALSE,
                                exclude = intersect(re_labels, vapply(m_sp$smooth, function(s) s$label, ""))))
   nd$n_near <- neighbourhood_n(d[d$Alpine == g, ])
@@ -737,7 +770,8 @@ meta <- raw %>%
     log10_reads = log10(alpha_total_n_reads),
     unmapped  = unmapped_raw_counts / total_raw_counts,
     across(all_of(rep_cols_env)),                                   # replicate flags (yes / no) of the lowland samples
-    across(any_of("cluster_id"))                                    # cluster of the sample (BioProject / location)
+    across(any_of("cluster_id")),                                   # cluster of the sample (BioProject / location)
+    strategy  = .strategy                                           # sequencing strategy (AMPLICON / WGS)
   ) %>%
   filter(is.finite(lon), is.finite(lat), abs(lon) <= 180, abs(lat) <= 90,
          is.finite(elevation), is.finite(log10_reads), is.finite(unmapped), !is.na(Alpine), !is.na(id))
@@ -920,7 +954,8 @@ make_pairs <- function(r) {
   pairs$d_depth <- abs(S$log10_reads[pairs$i] - S$log10_reads[pairs$j])   # difference in sequencing depth
   pairs$d_unm   <- abs(S$unmapped[pairs$i] - S$unmapped[pairs$j])          # difference in unmapped proportion
   pairs$ca <- S$cl[pairs$i]; pairs$cb <- S$cl[pairs$j]                       # the clusters of the two samples (the independent units of the standard errors)
-  pairs[, c("rep_id", "type", "bray", "jaccard", "d_elev", "d_lat", "geo_km", "d_depth", "d_unm", "nat_delev", "nat_geo", "ca", "cb")]
+  pairs$s_pair <- strategy_pair(S$strategy[pairs$i], S$strategy[pairs$j])     # the pair of sequencing strategies (a fixed effect)
+  pairs[, c("rep_id", "type", "bray", "jaccard", "d_elev", "d_lat", "geo_km", "d_depth", "d_unm", "nat_delev", "nat_geo", "ca", "cb", "s_pair")]
 }
 
 ## ---- B3. Models ---------------------------------------------------------------------------------------
@@ -962,20 +997,22 @@ prep_pairs <- function(P) {
   P <- P[P$type %in% keep, ]
   P$type <- factor(P$type, levels = intersect(beta_types, keep))
   P$log10_geo <- log10(pmax(P$geo_km, 0.1))
+  P$s_pair <- factor(P$s_pair, levels = names(sort(table(P$s_pair), decreasing = TRUE)))      # the most frequent pair of strategies is the reference
   P
 }
 
 # (elev) elevation difference accounting for geographic distance; (lat) latitude difference accounting for the elevation difference.
 # One intercept and one slope per pair TYPE; depth and unmapped-proportion differences as linear nuisance terms.
 beta_formula <- function(metric, kind)
-  as.formula(paste(metric, "~ type + d_depth + d_unm +", if (kind == "elev") "type:d_elev + type:log10_geo" else "type:d_lat + type:d_elev"))
+  as.formula(paste(metric, "~ type + d_depth + d_unm +", if (kind == "elev") "type:d_elev + type:log10_geo" else "type:d_lat + type:d_elev",
+                   if (nlevels(droplevels(P$s_pair)) > 1) "+ s_pair" else ""))
 clip01 <- function(x) pmin(pmax(x, 0), 1)
 
 # typical values per pair type (the natural median distance and elevation difference of the type, before stratification), and the
 # medians of the nuisance differences: the values at which the other variables are held when one curve is drawn
 typ <- function(P) {
   tp <- P %>% group_by(type) %>% summarise(d_elev = median(nat_delev), d_lat = median(d_lat), log10_geo = log10(pmax(median(nat_geo), 0.1)), .groups = "drop")
-  tp$d_depth <- median(P$d_depth); tp$d_unm <- median(P$d_unm); tp
+  tp$d_depth <- median(P$d_depth); tp$d_unm <- median(P$d_unm); tp$s_pair <- factor(levels(P$s_pair)[1], levels = levels(P$s_pair)); tp
 }
 curve_nd <- function(tp, P, v) bind_rows(lapply(levels(P$type), function(ty) {
   sub <- P[P$type == ty, ]; x <- seq(quantile(sub[[v]], .01), quantile(sub[[v]], .99), length.out = 80)
@@ -990,7 +1027,7 @@ type_compare <- list(c(2, 1), c(3, 1), c(3, 2))                 # indices into b
 # settings and the drawn samples are the same, so a problem in the models does not cost the distance computation again.
 pairs_key <- list(dist_breaks = CFG$dist_breaks_km, elev_breaks = CFG$elev_breaks_km, n_rep = CFG$n_rep, n_alpine_max = CFG$n_alpine_max,
                   n_pairs = CFG$n_pairs, rare_depth = CFG$rare_depth, n_ids = length(all_ids), ids_chars = sum(nchar(all_ids)), use_sets = use_sets,
-                  thin_m = CFG$thin_m, even_cell_deg = CFG$even_cell_deg, test = TEST_MODE, design = "one-per-cluster-v2")
+                  thin_m = CFG$thin_m, even_cell_deg = CFG$even_cell_deg, test = TEST_MODE, design = "one-per-cluster-v3-strategy")
 pairs_file <- out_b("pairs_all.rds")
 P_all <- NULL
 if (REUSE_FITS && file.exists(pairs_file)) {
@@ -1012,6 +1049,7 @@ if (is.null(P_all)) {
 P <- prep_pairs(P_all)
 message(sprintf("%d pairs from %d replicates in %d pair types", nrow(P), length(unique(P$rep_id)), nlevels(P$type)))
 print(table(type = P$type))
+print(table(type = P$type, strategies = P$s_pair))
 write.csv(P %>% count(rep_id, type), out_b("pair_counts.csv"), row.names = FALSE)
 # share of pairs with dissimilarity exactly 1 (no shared OTU): the pile that makes a beta regression fail
 at_one <- bind_rows(lapply(names(beta_metrics), function(mt)
@@ -1097,7 +1135,7 @@ y_breaks <- function(l) { b <- scales::extended_breaks()(l); b[b <= 1 + 1e-9] } 
 y_scale  <- scale_y_continuous(expand = expansion(mult = c(0.03, 0.06)), breaks = y_breaks)
 thin_txt <- sprintf("Each replicate: one random alpine sample per cluster (BioProject / location) and the same number of non-alpine samples, evenly spread over latitude / longitude and at most one per %g m", CFG$thin_m)
 pts_note <- if (CFG$beta_points_max > 0) sprintf("points = a random subset of %s pairs (the y axis is zoomed on the bulk of the pairs: the few with a much lower dissimilarity are not drawn and ribbons are clipped at the lower edge, but all pairs are in the models)", format(CFG$beta_points_max, big.mark = ",")) else "pairs not drawn"
-rob_txt <- "ordinary linear regression on the pairs of all replicates (lines = regression, ribbons = 95% interval, standard errors cluster-robust for pair data: pairs sharing a cluster are dependent), open circles = observed dissimilarity adjusted to the typical values of the other variables (mean in 8 bins of the x variable); stars = tests of the slope of each pair type and of the differences between two slopes (L = within lowland, A = within alpine, X = alpine vs lowland; *** p < 0.001, ** p < 0.01, * p < 0.05, ns; not adjusted for multiple tests)"
+rob_txt <- "ordinary linear regression on the pairs of all replicates (fixed effects: pair type, differences in sequencing depth and unmapped proportion, and the pair of sequencing strategies; lines for pairs of the most frequent pair of strategies; lines = regression, ribbons = 95% interval, standard errors cluster-robust for pair data: pairs sharing a cluster are dependent), open circles = observed dissimilarity adjusted to the typical values of the other variables (mean in 8 bins of the x variable); stars = tests of the slope of each pair type and of the differences between two slopes (L = within lowland, A = within alpine, X = alpine vs lowland; *** p < 0.001, ** p < 0.01, * p < 0.05, ns; not adjusted for multiple tests)"
 lab_beta <- function(d) {
   d$metric   <- factor(beta_metrics[d$metric], levels = beta_metrics)
   d$variable <- factor(beta_vars[d$variable], levels = beta_vars)
@@ -1186,7 +1224,7 @@ if (RUN_ALPHA && RUN_BETA) {
   if (is.null(pC) || is.null(pD)) stop("main figure: the Bray-Curtis models are missing")
   main_caption <- paste(
     "A, B: alpha diversity (observed OTUs, Shannon index, Pielou J) along elevation (A) and latitude (B); GAM partial effects",
-    "adjusted for sequencing depth and unmapped proportion, solid = net of space (95% CI), dashed = no spatial term; stars = test that the alpine gradient differs in shape from the",
+    "adjusted for sequencing depth, unmapped proportion and sequencing strategy (curves: the most frequent strategy), solid = net of space (95% CI), dashed = no spatial term; stars = test that the alpine gradient differs in shape from the",
     "lowland one (net model; *** p < 0.001, ** p < 0.01, * p < 0.05, ns).",
     "C: Bray-Curtis dissimilarity between pairs of samples (colour = pair type: within non-alpine, within alpine, between alpine and non-alpine)",
     "against the difference in elevation (left; accounting for geographic distance) and the difference in latitude (right; accounting for the elevation difference): one effect per pair type.",
@@ -1202,7 +1240,7 @@ if (RUN_ALPHA && RUN_BETA) {
   pA <- alpha_panel(grad_lab[["elevation"]], "A")
   pB <- alpha_panel(grad_lab[["glat"]], "B")
   ab_caption <- paste(sprintf("Alpha diversity (observed OTUs, Shannon index, Pielou J) along %s (axes: gradient_axes = '%s').", axes_txt, CFG$gradient_axes),
-                      "A, B: GAM partial effects adjusted for sequencing depth and unmapped proportion, solid = net of space (95% CI), dashed = no spatial term; stars = test that the alpine",
+                      "A, B: GAM partial effects adjusted for sequencing depth, unmapped proportion and sequencing strategy (curves: the most frequent strategy), solid = net of space (95% CI), dashed = no spatial term; stars = test that the alpine",
                       "gradient differs in shape from the lowland one (net model; *** p < 0.001, ** p < 0.01, * p < 0.05, ns).", alpha_txt)
   assemble_fig(file.path(out_folder, "fig2AB_alpha_gradients.png"), list(list(pA), list(pB)), get_legend(pA), ab_caption,
                width = 14, height = 8.5, row_heights = c(1, 1))

@@ -21,7 +21,8 @@
 #
 # MODEL AND STATISTICS (panels A, B; tables/model_coefficients.csv, tables/tests.csv)
 #   ONE ordinary linear regression per metric on the pairs of ALL replicates: dissimilarity ~ group * (log10 distance - log10 of the
-#   reference distance) + linear nuisance terms for the differences in sequencing depth and unmapped proportion (a straight line per group;
+#   reference distance) + linear nuisance terms for the differences in sequencing depth and unmapped proportion + the pair of SEQUENCING STRATEGIES
+#   (AMPLICON / WGS of the two samples, e.g. AMPLICON x WGS: a fixed effect in every pair regression of this script; lines for the most frequent pair) (a straight line per group;
 #   df_dist > 1 gives a natural spline instead). Distance is centred at the reference distance (1,000 km), so the coefficients read directly:
 #       (Intercept)               dissimilarity of the reference group (lowland) at 1,000 km
 #       group<G>                  <G> minus lowland: the difference in LEVEL at 1,000 km
@@ -310,6 +311,28 @@ design_at <- function(m, newdata) {
 }
 # END STATS
 
+
+# ---- Sequencing strategy: a FIXED EFFECT in every model ------------------------------------------------------------------------------------------
+# The column `strategy` of the sample table (written by microbeatlas_filter_data.R from the MicrobeAtlas run table): AMPLICON (16S amplicon sequencing) or
+# WGS (16S reads of shotgun metagenomes); samples without a run are UNKNOWN. The most frequent level is the reference: curves are drawn for it, and
+# alpine is compared with lowland at the same strategy. A model whose data hold a single level leaves the term out. For pairs of samples, the
+# pair of strategies (e.g. "AMPLICON x WGS") is the fixed effect.
+strategy_of <- function(tab) {
+  if (!"strategy" %in% names(tab)) {
+    message("WARNING: the sample table has no column 'strategy' (written by microbeatlas_filter_data.R): the models are NOT adjusted for the sequencing strategy")
+    return(factor(rep("UNKNOWN", nrow(tab))))
+  }
+  s <- toupper(trimws(as.character(tab$strategy))); s[is.na(s) | !nzchar(s) | s == "NA"] <- "UNKNOWN"
+  factor(s, levels = names(sort(table(s), decreasing = TRUE)))
+}
+strategy_rhs <- function(f) if (nlevels(droplevels(factor(f))) > 1) "+ strategy" else ""
+strategy_pair <- function(a, b) { a <- as.character(a); b <- as.character(b); ifelse(a <= b, paste(a, b, sep = " x "), paste(b, a, sep = " x ")) }
+strategy_table <- function(group, strategy, what = "samples") {
+  tb <- table(group, strategy); message(sprintf("Sequencing strategy (%s): %s", what, paste(vapply(rownames(tb), function(g) sprintf("%s %s", g, paste(sprintf("%s %d (%.0f%%)", colnames(tb), tb[g, ], 100 * tb[g, ] / max(sum(tb[g, ]), 1)), collapse = ", ")), ""), collapse = " | ")))
+}
+
+spt <- function(d) if ("s_pair" %in% names(d) && nlevels(droplevels(factor(d$s_pair))) > 1) " + s_pair" else ""     # the strategy term of a pair regression
+
 ## ---- 1. Data ------------------------------------------------------------------------------------------------------
 # The sample table is a TSV without quoting (its text fields contain commas): read it with quote = "" so that a stray double
 # quote cannot swallow the following lines; fill = FALSE makes a misaligned row an error.
@@ -330,11 +353,12 @@ meta <- raw %>%
   transmute(id = .data[[CFG$biom_id]], group = factor(.data[[CFG$group_col]], levels = CFG$groups),
             lon = Longitude, lat = Latitude, cl = as.character(cluster_id),
             reads = alpha_total_n_reads, log10_reads = log10(alpha_total_n_reads),
-            unmapped = unmapped_raw_counts / total_raw_counts) %>%
+            unmapped = unmapped_raw_counts / total_raw_counts, strategy = as.character(strategy_of(raw))) %>%
   filter(is.finite(lon), is.finite(lat), abs(lon) <= 180, abs(lat) <= 90, is.finite(log10_reads), reads >= CFG$rare_depth,
          is.finite(unmapped), !is.na(group), !is.na(id))
 no_cl <- is.na(meta$cl) | !nzchar(meta$cl); meta$cl[no_cl] <- paste0("none", seq_len(sum(no_cl)))      # a sample without a cluster is its own cluster
 meta$zone <- cut(meta$lat, c(-Inf, CFG$lat_breaks, Inf), labels = CFG$zone_names, right = FALSE)
+strategy_table(meta$group, meta$strategy)
 cat("\nSamples and clusters per group:\n")
 print(meta %>% group_by(group) %>% summarise(samples = n(), clusters = n_distinct(cl), .groups = "drop") %>% as.data.frame())
 cat("\nClusters per group and latitude zone:\n")
@@ -632,7 +656,8 @@ make_pairs <- function(S0, seed) {
   pairs$d_unm   <- abs(S$unmapped[pairs$i] - S$unmapped[pairs$j])          # difference in unmapped proportion
   pairs$a <- S$id[pairs$i]; pairs$b <- S$id[pairs$j]                       # the two samples of a pair
   pairs$ca <- S$cl[pairs$i]; pairs$cb <- S$cl[pairs$j]                     # and their clusters (the independent units of the standard errors)
-  pairs[, c("group", "bray", "jaccard", "geo_km", "d_depth", "d_unm", "a", "b", "ca", "cb")]
+  pairs$s_pair <- strategy_pair(S$strategy[pairs$i], S$strategy[pairs$j])   # the pair of sequencing strategies (a fixed effect)
+  pairs[, c("group", "bray", "jaccard", "geo_km", "d_depth", "d_unm", "a", "b", "ca", "cb", "s_pair")]
 }
 
 # All replicates of all analyses. Saved (pairs_all.rds) and reused on a rerun if the settings and the drawn samples are the same, so a
@@ -640,7 +665,7 @@ make_pairs <- function(S0, seed) {
 pairs_key <- list(dist_breaks = CFG$dist_breaks_km, n_rep = CFG$n_rep, n_per_group = CFG$n_per_group, n_pairs = CFG$n_pairs,
                   rare_depth = CFG$rare_depth, n_ids = length(all_ids), ids_chars = sum(nchar(all_ids)), thin_m = CFG$thin_m,
                   even_cell_deg = CFG$even_cell_deg, lat_breaks = CFG$lat_breaks, min_zone_clusters = CFG$min_zone_clusters,
-                  analyses = names(analyses), test = TEST_MODE, design = "decay-v4")
+                  analyses = names(analyses), test = TEST_MODE, design = "decay-v5-strategy")
 pairs_file <- file.path(out_folder, "pairs_all.rds")
 PP <- NULL
 if (REUSE_FITS && file.exists(pairs_file)) {
@@ -672,6 +697,7 @@ stars <- function(p) ifelse(is.na(p), "", ifelse(p < 0.001, "***", ifelse(p < 0.
 fmt <- function(x) sprintf("%+.3f", x)
 analyse <- function(P, groups_a, label) {
   P <- as.data.frame(P); P$group <- factor(P$group, levels = groups_a); P$log10_geo <- log10(pmax(P$geo_km, 0.1))
+  P$s_pair <- factor(P$s_pair, levels = names(sort(table(P$s_pair), decreasing = TRUE))); sp_ref <- levels(P$s_pair)[1]     # the most frequent pair of strategies = the reference of the lines
   rng <- P %>% group_by(group) %>% summarise(min_km = min(geo_km), q05_km = quantile(geo_km, CFG$common_q[1]), median_km = median(geo_km),
                                              q95_km = quantile(geo_km, CFG$common_q[2]), max_km = max(geo_km), n_pairs = n(), .groups = "drop") %>% as.data.frame()
   common <- c(max(rng$q05_km), min(rng$q95_km))
@@ -683,8 +709,8 @@ analyse <- function(P, groups_a, label) {
   if (any(table(P$group) < 50)) { message("  ", label, ": fewer than 50 pairs in a group: not analysed"); return(NULL) }
   med_depth <- median(P$d_depth); med_unm <- median(P$d_unm)
   c0 <- if (is.finite(ref_main)) log10(ref_main) else median(P$log10_geo)                      # distance is centred at the reference distance
-  fml <- function(metric) as.formula(sprintf("%s ~ group * %s + d_depth + d_unm", metric, if (CFG$df_dist > 1) sprintf("ns(log10_geo, df = %d)", CFG$df_dist) else sprintf("I(log10_geo - %s)", format(c0, digits = 10))))
-  nd_at <- function(m, g, x) data.frame(group = factor(g, levels = levels(m$model$group)), log10_geo = x, d_depth = med_depth, d_unm = med_unm)
+  fml <- function(metric) as.formula(sprintf("%s ~ group * %s + d_depth + d_unm%s", metric, if (CFG$df_dist > 1) sprintf("ns(log10_geo, df = %d)", CFG$df_dist) else sprintf("I(log10_geo - %s)", format(c0, digits = 10)), spt(P)))
+  nd_at <- function(m, g, x) data.frame(group = factor(g, levels = levels(m$model$group)), log10_geo = x, d_depth = med_depth, d_unm = med_unm, s_pair = factor(sp_ref, levels = levels(P$s_pair)))
   pred_at <- function(m, g, x) as.numeric(predict(m, nd_at(m, g, x)))                        # predictions, vectorised (lines, adjusted values)
   grid_g <- bind_rows(lapply(groups_a, function(g) { x <- P$log10_geo[P$group == g]; data.frame(group = g, x = seq(quantile(x, 0.01), quantile(x, 0.99), length.out = 80)) }))
   curves <- list(); adj <- list(); checks <- list(); fits <- list()
@@ -781,7 +807,7 @@ if (CFG$df_dist == 1 && all(c("Alpine", "Lowland") %in% main$groups) && length(u
   c0m <- if (is.finite(main$ref_main)) log10(main$ref_main) else median(P_all$log10_geo)
   conv_one <- function(rs) {
     d <- P_all[P_all$rep_id %in% rs, ]
-    m <- lm(as.formula(sprintf("bray ~ group * I(log10_geo - %s) + d_depth + d_unm", format(c0m, digits = 10))), data = d)
+    m <- lm(as.formula(sprintf("bray ~ group * I(log10_geo - %s) + d_depth + d_unm%s", format(c0m, digits = 10), spt(d))), data = d)
     V <- dyadic_vcov(model.matrix(m), resid(m), d$ca, d$cb); b <- coef(m); sl <- grep("^groupAlpine:", names(b), value = TRUE)
     data.frame(level = unname(b["groupAlpine"]), level_se = sqrt(V["groupAlpine", "groupAlpine"]), rise = unname(b[sl]), rise_se = sqrt(V[sl, sl]))
   }
@@ -808,7 +834,7 @@ if (isTRUE(CFG$loo) && CFG$df_dist == 1 && all(c("Alpine", "Lowland") %in% main$
   alp_cl_pairs <- unique(c(P_all$ca[P_all$group == "Alpine"], P_all$cb[P_all$group == "Alpine"]))
   loo_fit <- function(d, label, kind, col, removed) {
     bind_rows(lapply(names(metrics), function(mt) {
-      m <- lm(as.formula(sprintf("%s ~ group * I(log10_geo - %s) + d_depth + d_unm", mt, format(c0m, digits = 10))), data = d)
+      m <- lm(as.formula(sprintf("%s ~ group * I(log10_geo - %s) + d_depth + d_unm%s", mt, format(c0m, digits = 10), spt(d))), data = d)
       V <- dyadic_vcov(model.matrix(m), resid(m), d$ca, d$cb); if (is.null(V)) return(NULL)
       dfree <- max(attr(V, "G") - 1, 1); b <- coef(m); terms_q <- list(level = "groupAlpine", rise = grep("^groupAlpine:", names(b), value = TRUE))
       bind_rows(lapply(names(terms_q), function(q) { tm <- terms_q[[q]]; est <- unname(b[tm]); se <- sqrt(V[tm, tm])
@@ -886,12 +912,13 @@ region_pairs <- function(S0) {
   bray <- as.numeric(Matrix::colSums(abs(Prel[, ij[, 1], drop = FALSE] - Prel[, ij[, 2], drop = FALSE]))) / 2
   data.frame(ra = S$region[ij[, 1]], rb = S$region[ij[, 2]], ca = S$cl[ij[, 1]], cb = S$cl[ij[, 2]], bray = bray,
              geo_km = geosphere::distHaversine(cbind(S$lon[ij[, 1]], S$lat[ij[, 1]]), cbind(S$lon[ij[, 2]], S$lat[ij[, 2]])) / 1000,
-             d_depth = abs(S$log10_reads[ij[, 1]] - S$log10_reads[ij[, 2]]), d_unm = abs(S$unmapped[ij[, 1]] - S$unmapped[ij[, 2]]), stringsAsFactors = FALSE)
+             d_depth = abs(S$log10_reads[ij[, 1]] - S$log10_reads[ij[, 2]]), d_unm = abs(S$unmapped[ij[, 1]] - S$unmapped[ij[, 2]]),
+             s_pair = strategy_pair(S$strategy[ij[, 1]], S$strategy[ij[, 2]]), stringsAsFactors = FALSE)
 }
 rp <- NULL
 if (length(reg_all) >= 2) {
   rp_file <- file.path(out_folder, "region_pairs.rds")
-  rp_key <- list(ids = sum(nchar(unlist(lapply(region_sets, `[[`, "id")))), n = CFG$n_rep, keep = reg_pair_set, src = region_kind, rare = CFG$rare_depth, test = TEST_MODE, v = 3)
+  rp_key <- list(ids = sum(nchar(unlist(lapply(region_sets, `[[`, "id")))), n = CFG$n_rep, keep = reg_pair_set, src = region_kind, rare = CFG$rare_depth, test = TEST_MODE, v = 4)
   if (REUSE_FITS && file.exists(rp_file)) { rp_c <- readRDS(rp_file); if (identical(rp_c$key, rp_key)) { rp <- rp_c$rp; message("Reusing the saved region pairs: ", rp_file) } }
   if (is.null(rp)) {
     message("Region grid: dissimilarities of all pairs of alpine clusters, ", CFG$n_rep, " replicates")
@@ -908,14 +935,18 @@ if (!is.null(rp)) {
   # ONE value per pair of clusters: the mean over the replicates (the replicates only redraw which sample represents a cluster), so that every pair of clusters, and
   # with it every cluster, counts equally; the adjustment, the medians, the network and the violins all work on these pairs of clusters
   rp$cpkey <- paste(pmin(rp$ca, rp$cb), pmax(rp$ca, rp$cb), sep = "|")
-  cp <- rp %>% group_by(ra, rb, cpkey) %>% summarise(ca = first(ca), cb = first(cb), bray = mean(bray), d_depth = mean(d_depth), d_unm = mean(d_unm), geo_km = mean(geo_km), n_rep = n(), .groups = "drop") %>% as.data.frame()
+  cp <- rp %>% group_by(ra, rb, cpkey) %>% summarise(ca = first(ca), cb = first(cb), bray = mean(bray), d_depth = mean(d_depth), d_unm = mean(d_unm), geo_km = mean(geo_km), s_pair = names(sort(table(s_pair), decreasing = TRUE))[1], n_rep = n(), .groups = "drop") %>% as.data.frame()
   cp$cell <- paste(cp$ra, cp$rb, sep = " | "); cp$log10_geo <- log10(pmax(cp$geo_km, 0.1))
   fit_rows <- !(cp$ra %in% reg_excl | cp$rb %in% reg_excl)                                        # the excluded ranges do not take part in estimating the adjustment
   adjust_pairs <- function(with_space) {
     dm <- function(x) x - ave(x, cp$cell)
     X <- cbind(d_depth = dm(cp$d_depth), d_unm = dm(cp$d_unm)); if (with_space) X <- cbind(X, log10_geo = dm(cp$log10_geo))
+    sf <- factor(cp$s_pair, levels = names(sort(table(cp$s_pair[fit_rows]), decreasing = TRUE)))             # the pair of strategies: indicators of the non-reference pairs
+    D <- if (nlevels(droplevels(sf[fit_rows])) > 1) { M <- model.matrix(~ sf)[, -1, drop = FALSE]; M[, colSums(M[fit_rows, , drop = FALSE]) > 0, drop = FALSE] } else NULL
+    if (!is.null(D)) { colnames(D) <- paste0("sp", seq_len(ncol(D))); X <- cbind(X, apply(D, 2, dm)); colnames(X)[(ncol(X) - ncol(D) + 1):ncol(X)] <- colnames(D) }
     b <- qr.solve(X[fit_rows, , drop = FALSE], dm(cp$bray)[fit_rows])
     y <- cp$bray - b["d_depth"] * (cp$d_depth - median(cp$d_depth[fit_rows])) - b["d_unm"] * (cp$d_unm - median(cp$d_unm[fit_rows]))
+    if (!is.null(D)) y <- y - drop(D %*% b[colnames(D)])                                                 # to the most frequent pair of strategies
     if (with_space) y <- y - b["log10_geo"] * (cp$log10_geo - median(cp$log10_geo[fit_rows]))
     clip01(y)
   }
@@ -949,7 +980,7 @@ umap_pairs <- function(d, spaces, n_rep, n_pairs, seed) {
     ix <- ix_by_group[[g]]; ix <- ix[sample.int(length(ix))]; ix <- ix[!duplicated(d$cl[ix])]                 # one random sample per cluster
     if (length(ix) < 3) return(NULL)
     np <- min(n_pairs, choose(length(ix), 2)); a <- sample(ix, np, TRUE); b <- sample(ix, np, TRUE); k <- a != b; a <- a[k]; b <- b[k]
-    out <- data.frame(rep = r, group = g, ca = d$cl[a], cb = d$cl[b], stringsAsFactors = FALSE,
+    out <- data.frame(rep = r, group = g, ca = d$cl[a], cb = d$cl[b], s_pair = if ("strategy" %in% names(d)) strategy_pair(d$strategy[a], d$strategy[b]) else "all", stringsAsFactors = FALSE,
                       geo_km = geosphere::distHaversine(cbind(d$lon[a], d$lat[a]), cbind(d$lon[b], d$lat[b])) / 1000)
     for (sp in names(spaces)) out[[sp]] <- sqrt(rowSums((spaces[[sp]][a, , drop = FALSE] - spaces[[sp]][b, , drop = FALSE])^2))
     out
@@ -961,7 +992,7 @@ umap_sim_test <- function(P, resp) {
   P$group <- factor(P$group, levels = c("Lowland", "Alpine")); P$log10_geo <- log10(pmax(P$geo_km, 0.1))
   mn <- tapply(P[[resp]], P$group, mean)
   bind_rows(lapply(c(crude = FALSE, adjusted = TRUE), function(adj) {
-    m <- lm(as.formula(paste(resp, "~ group", if (adj) "+ log10_geo" else "")), data = P)
+    m <- lm(as.formula(paste(resp, "~ group", if (adj) paste("+ log10_geo", spt(P)) else "")), data = P)                  # adjusted: distance and the pair of strategies
     V <- dyadic_vcov(model.matrix(m), resid(m), P$ca, P$cb); dfree <- max(attr(V, "G") - 1, 1)
     est <- unname(coef(m)["groupAlpine"]); se <- sqrt(V["groupAlpine", "groupAlpine"])
     data.frame(mean_lowland = unname(mn["Lowland"]), mean_alpine = unname(mn["Alpine"]), estimate = est, se = se, lo = est - qt(0.975, dfree) * se, hi = est + qt(0.975, dfree) * se,
@@ -1000,7 +1031,7 @@ spread_boot <- function(csA, csL, B) {
 
 umap_space_lab <- c(umap2d = "UMAP (2D)", pcs = sprintf("Hellinger PCs (%dD)", ncol(pcs_keep)))
 spaces <- list(umap2d = as.matrix(nm[, c("UMAP1", "UMAP2")]), pcs = pcs_keep[nm$id, , drop = FALSE])
-d_grp <- data.frame(group = as.character(nm$group), cl = nm$cl, lon = nm$lon, lat = nm$lat, stringsAsFactors = FALSE)
+d_grp <- data.frame(group = as.character(nm$group), cl = nm$cl, lon = nm$lon, lat = nm$lat, strategy = meta$strategy[match(nm$id, meta$id)], stringsAsFactors = FALSE)
 UP <- umap_pairs(d_grp, spaces, CFG$umap_test_rep, CFG$umap_test_pairs, 600)
 sim_tab <- bind_rows(lapply(names(spaces), function(sp) cbind(space = sp, umap_sim_test(UP, sp))))
 write.csv(sim_tab, out_t("umap_similarity_test.csv"), row.names = FALSE)
@@ -1341,7 +1372,7 @@ if (!is.null(cell_stats) && length(reg_all) >= 3) {
   L_main <- net_layout("median_adj")
   message(sprintf("Range network: %d ranges (%d named, %d of them main ranges), %d edges (the %d most similar ranges of each + the minimum spanning tree); the two MDS axes show %.0f%% of the variation of the median dissimilarities",
                   length(reg_all), sum(net_nodes$named), sum(net_nodes$main), L_main$n_edges, CFG$net_k, 100 * L_main$share))
-  pD <- net_plot(L_main, "D", "Median Bray-Curtis\ndissimilarity of the pairs\nof clusters between\nranges (adjusted for\ndepth / unmapped,\nnot for distance)", inset = "median_adj")
+  pD <- net_plot(L_main, "D", "Median Bray-Curtis\ndissimilarity of the pairs\nof clusters between\nranges (adjusted for\ndepth / unmapped /\nstrategy, not for\ndistance)", inset = "median_adj")
   reg_tab <- bind_rows(lapply(c("median", "median_adj", "median_adj_space"), function(vc) { r <- net_reg(vc); if (is.null(r)) NULL else r$stats }))
   if (nrow(reg_tab)) {
     write.csv(reg_tab, out_t("range_distance_regression.csv"), row.names = FALSE)
@@ -1354,7 +1385,7 @@ if (!is.null(cell_stats) && length(reg_all) >= 3) {
 stat_txt <- paste("Statistics: one linear regression per metric on the pairs of all replicates with a group x distance interaction (distance centred at the reference distance); the stars are the tests of its terms (level at the reference distance and rise per 10-fold distance of A = alpine, L = lowland; A-L = alpine minus lowland), with standard errors that are cluster-robust for pair data (pairs sharing a cluster are dependent; Aronow et al. 2015; the clusters are the independent units); *** p < 0.001, ** p < 0.01, * p < 0.05, ns; not adjusted for multiple tests. All coefficients: tables/model_coefficients.csv.")
 caption <- paste(
   "Distance decay of community dissimilarity in alpine and lowland soils (samples within 20 km of an alpine area are not used), the ordination of the soils and the dissimilarity between mountain ranges.",
-  sprintf("A, B: Bray-Curtis and Jaccard dissimilarity between pairs of samples of the same group against geographic distance (one straight line per group%s). Lines = regression, ribbons = 95%% interval, open circles = observed dissimilarity adjusted to the median differences in sequencing depth and unmapped proportion (mean of %d bins of distance with equal numbers of pairs, pooled over the replicates)%s.",
+  sprintf("A, B: Bray-Curtis and Jaccard dissimilarity between pairs of samples of the same group against geographic distance (one straight line per group%s). Lines = regression, ribbons = 95%% interval, open circles = observed dissimilarity adjusted to the median differences in sequencing depth and unmapped proportion and to the most frequent pair of sequencing strategies (mean of %d bins of distance with equal numbers of pairs, pooled over the replicates)%s.",
           if (CFG$df_dist > 1) sprintf("; natural spline with %d df", CFG$df_dist) else "", CFG$n_bins, if (isTRUE(CFG$rep_dots)) sprintf("; small dots = the same bin means in each of the %d replicates", CFG$n_rep) else ""),
   sprintf("Each of %d replicates: %d samples per group (one random sample per BioProject / location cluster, at least %g m apart, cut down evenly over %g-degree latitude / longitude cells) and up to %d pairs per group (random within classes of geographic distance); the pairs of all replicates are analysed together.", CFG$n_rep, n_main, CFG$thin_m, CFG$even_cell_deg, CFG$n_pairs),
   stat_txt,
@@ -1371,8 +1402,8 @@ saveRDS(list(A = pA, B = pB, C = pC, D = pD), file.path(out_folder, "fig3_panels
 # Supplementary 7: the network of the ranges without and with the adjustment for geographic distance (the layout of B rotated onto that of A)
 if (!is.null(L_main)) {
   L_sp <- net_layout("median_adj_space", ref = L_main$xy_mds)
-  pS7a <- net_plot(L_main, "A", "Median dissimilarity of\nthe pairs of clusters\nbetween ranges (adjusted\nfor depth / unmapped,\nnot for distance)", inset = "median_adj")
-  pS7b <- net_plot(L_sp, "B", "Median dissimilarity of\nthe pairs of clusters\nbetween ranges (adjusted\nfor depth / unmapped\nAND for distance)", inset = "median_adj_space")
+  pS7a <- net_plot(L_main, "A", "Median dissimilarity of\nthe pairs of clusters\nbetween ranges (adjusted\nfor depth / unmapped /\nstrategy, not for\ndistance)", inset = "median_adj")
+  pS7b <- net_plot(L_sp, "B", "Median dissimilarity of\nthe pairs of clusters\nbetween ranges (adjusted\nfor depth / unmapped /\nstrategy AND distance)", inset = "median_adj_space")
   cap7 <- paste("Supplementary Figure 7. The network of the mountain ranges (nodes: ranges, colours as in Figure 3C for the main ranges and pale tints of the continent colour for the others, size = number of alpine clusters; the main ranges are named in bold, the others if they have enough clusters) without (A, as in Figure 3D) and with (B) the adjustment for geographic distance.",
                 "The nodes are placed by classical multidimensional scaling of the median Bray-Curtis dissimilarity of all pairs of alpine clusters of two ranges (replicates of one random alpine sample per cluster; every pair of clusters has one value, the mean over the replicates), edges link every range to its most similar ranges (and the minimum spanning tree), coloured by the median dissimilarity. In both panels the dissimilarity is adjusted to the median differences in sequencing depth and unmapped proportion; in B also to the median geographic distance of the pairs (a common slope of the dissimilarity on log10 distance, estimated within pairs of ranges), so B shows how different the ranges are at the same distance; its layout is rotated and scaled onto that of A to make the two comparable. Compare the two: ranges that are far apart in A and close together in B are far apart in space rather than different. Insets: the median dissimilarity of every pair of ranges against the distance between them with the regression line (cluster-robust standard errors for pairs of ranges); in B the slope should be near zero if the adjustment has removed the effect of distance.",
                 sprintf("The two axes show %.0f%% (A) and %.0f%% (B) of the variation. The numbers (raw and adjusted medians, median distance, number of pairs of clusters) are in tables/range_pair_dissimilarity.csv.", 100 * L_main$share, 100 * L_sp$share),
@@ -1439,7 +1470,7 @@ if (!is.null(loo) && any(loo$kind != "all")) {
       theme_fig + theme(plot.title = element_text(size = 10, face = "bold"))
   }
   pS10 <- list(loo_panel("bray", "level", "A"), loo_panel("jaccard", "level", "B"), loo_panel("bray", "rise", "C"), loo_panel("jaccard", "rise", "D"))
-  cap10 <- paste(paste0("Supplementary Figure 10. Does the alpine - lowland result depend on one mountain range or one continent? The main model (dissimilarity ~ group x distance + depth and unmapped differences; Figure 3A, B) was refitted after removing every alpine pair that involves a cluster of one range (upper facets: the coloured main ranges",
+  cap10 <- paste(paste0("Supplementary Figure 10. Does the alpine - lowland result depend on one mountain range or one continent? The main model (dissimilarity ~ group x distance + depth and unmapped differences + pair of sequencing strategies; Figure 3A, B) was refitted after removing every alpine pair that involves a cluster of one range (upper facets: the coloured main ranges",
                         if (length(excl_found)) paste0(" and the excluded ", paste(excl_found, collapse = ", ")) else "", "; the number of alpine clusters removed in brackets) or of one continent (lower facets); a cluster belongs to the range or continent where most of its samples are, and the groups were not re-matched."),
                  "Points and bars: the estimate and its 95% interval (cluster-robust standard errors for pair data; *** p < 0.001, ** p < 0.01, * p < 0.05, ns); the grey band and the vertical line: the estimate from all the data and its interval; dashed: no difference.",
                  "A, B: the difference in dissimilarity at the reference distance; C, D: the difference in the rise per 10-fold distance. If every estimate stays within the grey band, no single range or continent drives the result.")
@@ -1469,9 +1500,10 @@ if (length(zone_res)) {
 P0 <- main$P; groups0 <- main$groups
 in_common <- P0$geo_km >= main$common[1] & P0$geo_km <= main$common[2]
 m0 <- mean(P0$log10_geo[in_common])                                         # the mean distance of the pairs in the range common to all groups (log10 km)
-model_labels <- c("1  Crude: group only", "2  + sequencing depth, unmapped proportion", "3  + geographic distance (one slope for all)",
+model_labels <- c("1  Crude: group only", "2  + sequencing depth, unmapped proportion, strategy", "3  + geographic distance (one slope for all)",
                   sprintf("4  + a distance slope per group (main model), at %s km", fmt_km(10^m0)))
-fmls <- list(~ group, ~ group + d_depth + d_unm, ~ group + d_depth + d_unm + log10_geo, as.formula(sprintf("~ group * I(log10_geo - %s) + d_depth + d_unm", format(m0, digits = 10))))
+sp0 <- spt(P0)
+fmls <- list(~ group, as.formula(paste("~ group + d_depth + d_unm", sp0)), as.formula(paste("~ group + d_depth + d_unm + log10_geo", sp0)), as.formula(sprintf("~ group * I(log10_geo - %s) + d_depth + d_unm%s", format(m0, digits = 10), sp0)))
 contr <- bind_rows(lapply(names(metrics), function(mt) bind_rows(lapply(seq_along(fmls), function(k) {
   m <- lm(update.formula(fmls[[k]], as.formula(paste(mt, "~ ."))), data = P0)
   V <- dyadic_vcov(model.matrix(m), resid(m), P0$ca, P0$cb); if (is.null(V)) return(NULL)
@@ -1526,7 +1558,7 @@ forest <- function(mt, tag, ttl) {
 pS3 <- forest("bray", "C", "Bray-Curtis"); pS4 <- forest("jaccard", "D", "Jaccard (rarefied)")
 s6cap <- paste("Supplementary Figure 6. The overall dissimilarity of alpine and lowland soils, crude and adjusted.",
                sprintf("A: dissimilarity of the pairs of samples of each group (all replicates and distances; violin, box = quartiles, diamond = mean; %s pairs). B: the geographic distance of the same pairs (shaded: the range common to all groups): the groups do not cover the same distances, so the crude comparison in A mixes differences in the communities with differences in where the pairs are.", format(nrow(P0), big.mark = ",")),
-               "C, D: differences between the groups (A = alpine, L = lowland) estimated by four linear regressions that add, one after the other, the differences in sequencing depth and unmapped proportion, the geographic distance (log10), and a distance slope per group (the main model of Figure 3, evaluated at the mean distance of the pairs in the common range); points = estimates, bars = 95% intervals, standard errors cluster-robust for pair data (pairs sharing a cluster are dependent; the clusters are the independent units); *** p < 0.001, ** p < 0.01, * p < 0.05, ns; not adjusted for multiple tests. A difference that shrinks towards 0 when distance is added reflects where the pairs are, not the communities.")
+               "C, D: differences between the groups (A = alpine, L = lowland) estimated by four linear regressions that add, one after the other, the differences in sequencing depth and unmapped proportion and the pair of sequencing strategies, the geographic distance (log10), and a distance slope per group (the main model of Figure 3, evaluated at the mean distance of the pairs in the common range); points = estimates, bars = 95% intervals, standard errors cluster-robust for pair data (pairs sharing a cluster are dependent; the clusters are the independent units); *** p < 0.001, ** p < 0.01, * p < 0.05, ns; not adjusted for multiple tests. A difference that shrinks towards 0 when distance is added reflects where the pairs are, not the communities.")
 assemble_fig(file.path(out_folder, "figS6_overall_dissimilarity.png"), list(list(pS1, pS2), list(pS3, pS4)), get_legend(pS3 + theme(legend.position = "top")), s6cap, width = 13, height = 11.5)
 
 message("Done. Outputs in ", out_folder)
