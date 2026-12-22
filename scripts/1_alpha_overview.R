@@ -40,8 +40,14 @@ dir.create(out_folder, recursive = TRUE, showWarnings = FALSE)
 CFG <- list(
   alpha_file  = sample_table,
   map_ylim    = c(-60, 83),     # latitude window of the map (Antarctica is cut by default)
-  pt_size     = c(Lowland = 0.5,  Perialpine = 0.6, Alpine = 0.8),    # map point sizes
-  pt_alpha    = c(Lowland = 0.35, Perialpine = 0.6, Alpine = 0.8),    # map point transparencies
+  pt_size     = c(Lowland = 0.7,  Perialpine = 0.9, Alpine = 1.9),    # map point sizes (mm-ish; the map is printed 13 in wide: the alpine dots must read online)
+  pt_alpha    = c(Lowland = 0.4,  Perialpine = 0.6, Alpine = 0.9),    # map point transparencies
+  pt_halo     = 0.6,            # a white ring of this extra size around the alpine dots (0 = none): they stay visible over the lowland dots
+  map_boxes   = TRUE,           # a box per continent on the map: samples, sequencing strategies and the main mountain ranges of the alpine samples
+  box_n_ranges = 5,             # mountain ranges named per box (the most alpine clusters)
+  gmba_path   = file.path(data_folder, "GMBA"),   # GMBA Mountain Inventory v2 (as in script 3): the mountain range of every alpine sample, for the boxes
+  range_level = NA,             # as in script 3: NA = the ranges of the column Select_300
+  range_max_km = 50,            # as in script 3: an alpine sample outside every polygon goes to the nearest one closer than this (km)
   depth_xmax  = 5e5,            # panel B: x axis is cut here (reads)
   log_y       = TRUE,           # panel B: log10 y axis for observed OTUs
   k_space     = 60,             # basis dimension of the sos spatial spline
@@ -58,7 +64,7 @@ CFG <- list(
   max_re_levels = 3000,           # safety: the random effect may have at most this many levels (the cost grows steeply with the levels)
   n_plot_lowland = 20000,       # lowland points drawn behind the GAM curves (plot only)
   fig_width   = 13,             # inches
-  row_heights = c(6, 4.2, 3.8), # inches: map | B, C | D, E
+  row_heights = c(7.8, 4.2, 3.8), # inches: map (with the bands of the continent boxes) | B, C | D, E
   nthreads    = 4,
   cols        = c(Lowland = "#7C9885", Perialpine = "#4FA3A5", Alpine = "#2B6CB0")   # greyish green, teal, blue
 )
@@ -200,11 +206,112 @@ theme_fig <- theme_bw(base_size = 12) +
         strip.background = element_rect(fill = "grey95"))
 
 ## ---- 2. Panel A: world map ---------------------------------------------------------
-world <- map_data("world")
+# The continent of a point (the same rules as script 3) and the GMBA mountain range of an alpine sample (as in script 3: the smallest Select_300
+# polygon that contains it, else the nearest one within range_max_km; cached in the output folder)
+continent_of <- function(lat, lon) {
+  out <- rep("Other", length(lat))
+  set <- function(cond, name) out[cond & out == "Other"] <<- name
+  set(lat < -60, "Antarctica")
+  set(lon >= -161 & lon <= -154 & lat >= 18 & lat <= 23, "Oceania")
+  set(lon >= -170 & lon <= -50 & lat >= 12, "North America")
+  set(lon >= -85 & lon <= -30 & lat < 12, "South America")
+  set((lon >= 110 & lat < -9) | (lon >= 140 & lat < 0), "Oceania")
+  set((lon >= -20 & lon <= 34 & lat >= -36 & lat <= 37) | (lon > 34 & lon <= 52 & lat >= -36 & lat <= 12), "Africa")
+  set(lat >= 35 & lon >= -25 & lon <= 45 & !(lon >= 26 & lat < 43), "Europe")
+  set(lat > -10 & lon > 26, "Asia")
+  out
+}
+range_of <- function(lon, lat) {
+  p <- CFG$gmba_path
+  if (is.null(p) || !(file.exists(p) || dir.exists(p)) || !requireNamespace("sf", quietly = TRUE)) { message("Map boxes: no GMBA inventory (", p, ") or no sf: no mountain ranges named"); return(rep(NA_character_, length(lon))) }
+  shp <- p
+  if (dir.exists(p)) { fl <- list.files(p, pattern = "\\.shp$", recursive = TRUE, full.names = TRUE); fs <- fl[grepl("standard", basename(fl), ignore.case = TRUE) & !grepl("basic|broad", basename(fl), ignore.case = TRUE)]
+                       shp <- if (length(fs)) fs[1] else if (length(fl)) fl[1] else NA_character_ }
+  if (is.na(shp)) return(rep(NA_character_, length(lon)))
+  cache <- file.path(out_folder, "gmba_ranges.rds"); key <- list(shp = shp, size = file.size(shp), level = CFG$range_level)
+  polys <- NULL
+  if (file.exists(cache)) { cc <- readRDS(cache); if (identical(cc$key, key)) polys <- cc$polys }
+  if (is.null(polys)) {
+    g <- sf::st_read(shp, quiet = TRUE); if (!"DBaseName" %in% names(g)) return(rep(NA_character_, length(lon)))
+    sel <- if (is.na(CFG$range_level)) { if ("Select_300" %in% names(g)) { sc <- trimws(as.character(g$Select_300)); !is.na(sc) & nzchar(sc) & !(toupper(sc) %in% c("0", "FALSE", "F", "N", "NO", "NA")) } else rep(TRUE, nrow(g)) } else !is.na(g$Hier_Lvl) & g$Hier_Lvl == CFG$range_level
+    old <- suppressMessages(sf::sf_use_s2(FALSE)); on.exit(suppressMessages(sf::sf_use_s2(old)), add = TRUE)
+    g <- sf::st_transform(sf::st_make_valid(g[sel, ]), "+proj=moll +lon_0=0 +datum=WGS84 +units=m +no_defs")
+    polys <- sf::st_sf(name = as.character(g$DBaseName), area = as.numeric(sf::st_area(g)), geometry = sf::st_geometry(g)); saveRDS(list(key = key, polys = polys), cache)
+  }
+  old <- suppressMessages(sf::sf_use_s2(FALSE)); on.exit(suppressMessages(sf::sf_use_s2(old)), add = TRUE)
+  pts <- sf::st_transform(sf::st_as_sf(data.frame(lon = lon, lat = lat), coords = c("lon", "lat"), crs = 4326), sf::st_crs(polys))
+  hit <- sf::st_intersects(pts, polys)
+  out <- vapply(hit, function(h) if (length(h)) polys$name[h[which.min(polys$area[h])]] else NA_character_, "")
+  miss <- which(is.na(out))
+  if (length(miss)) { nn <- sf::st_nearest_feature(pts[miss, ], polys); dk <- as.numeric(sf::st_distance(pts[miss, ], polys[nn, ], by_element = TRUE)) / 1000
+                      out[miss[dk <= CFG$range_max_km]] <- polys$name[nn[dk <= CFG$range_max_km]] }
+  out
+}
+# One box per continent with alpine samples: the numbers of samples per group, the sequencing strategies of the alpine samples, and the mountain ranges
+# with the most alpine clusters. The boxes sit in a band above (northern continents) and below (southern) the map, so they never hide samples,
+# each with a thin line to the centre of the continent's alpine samples.
+box_band <- 34                                                                             # height of each band in degrees of latitude
+north_cont <- c("North America", "Europe", "Asia"); all_cont <- c("North America", "South America", "Europe", "Africa", "Asia", "Oceania")
+map_boxes <- NULL
+# a card per continent (a small ggplot drawn into the band): name, numbers of samples, a bar of the sequencing strategies of the alpine samples
+# (labelled where wide enough), and the mountain ranges with the most alpine clusters
+strat_cols <- c(AMPLICON = "#D9A441", WGS = "#7A5195", "RNA-SEQ" = "#E05C78", OTHER = "grey70")
+strat_lab  <- c(AMPLICON = "amplicon", WGS = "shotgun", "RNA-SEQ" = "RNA-seq", OTHER = "other")
+box_card <- function(b) {
+  st <- strsplit(strsplit(b$strategies, ";")[[1]], "="); st <- setNames(as.numeric(vapply(st, `[`, "", 2)), vapply(st, `[`, "", 1))
+  st <- st[st > 0]; st <- st[order(match(names(st), names(strat_cols)))]; sh <- st / sum(st)
+  bar <- data.frame(k = names(sh), x0 = 0.03 + 0.94 * c(0, head(cumsum(sh), -1)), x1 = 0.03 + 0.94 * cumsum(sh), sh = as.numeric(sh))
+  bar$fill <- ifelse(bar$k %in% names(strat_cols), strat_cols[bar$k], "grey70"); bar$lab <- ifelse(bar$sh >= 0.2, sprintf("%s %.0f%%", ifelse(bar$k %in% names(strat_lab), strat_lab[bar$k], tolower(bar$k)), 100 * bar$sh), ifelse(bar$sh >= 0.08, sprintf("%.0f%%", 100 * bar$sh), ""))
+  rg <- strsplit(b$ranges, ";")[[1]]; mk <- function(r) if (length(r) && any(nzchar(r))) paste0("Main ranges: ", paste(r, collapse = ", ")) else "Main ranges: none assigned"
+  wr <- function(r) strwrap(mk(r), b$wrap, exdent = 4)
+  while (length(wr(rg)) > 2 && length(rg) > 1) rg <- head(rg, -1)                          # at most two lines: drop the smallest ranges that do not fit
+  rg_txt <- paste(wr(rg), collapse = "\n")
+  num <- sprintf("%s alpine (%d clusters)  \u00b7  %s lowland", format(b$n_alp, big.mark = ","), b$n_cl, format(b$n_low, big.mark = ","))
+  ggplot() +
+    annotate("text", x = 0.03, y = 0.88, label = b$continent, hjust = 0, fontface = "bold", size = 3.6) +
+    annotate("text", x = 0.97, y = 0.88, label = num, hjust = 1, size = 2.9, colour = "grey20") +
+    geom_rect(data = bar, aes(xmin = x0, xmax = x1, ymin = 0.52, ymax = 0.72), fill = bar$fill, colour = "white", linewidth = 0.3) +
+    geom_text(data = bar[nzchar(bar$lab), ], aes(x = (x0 + x1) / 2, y = 0.62, label = lab), size = 2.6, colour = "white", fontface = "bold") +
+    annotate("text", x = 0.03, y = 0.43, label = rg_txt, hjust = 0, vjust = 1, size = 2.7, lineheight = 1.0, colour = "grey15") +
+    scale_x_continuous(limits = c(0, 1), expand = c(0, 0)) + scale_y_continuous(limits = c(0, 1), expand = c(0, 0)) +
+    theme_void() + theme(plot.background = element_rect(fill = "white", colour = "grey55", linewidth = 0.4), plot.margin = margin(1, 1, 1, 1))
+}
+if (isTRUE(CFG$map_boxes)) {
+  d$continent <- continent_of(d$lat, d$lon)
+  ia <- which(d$Alpine == "Alpine"); rng <- rep(NA_character_, nrow(d)); rng[ia] <- range_of(d$lon[ia], d$lat[ia])
+  cl <- if ("cluster_id" %in% names(d)) as.character(d$cluster_id) else as.character(seq_len(nrow(d)))
+  str_lab <- c(AMPLICON = "amplicon", WGS = "shotgun", "RNA-SEQ" = "RNA-seq", OTHER = "other")
+  conts <- intersect(all_cont, unique(d$continent[ia]))
+  map_boxes <- bind_rows(lapply(conts, function(cn) {
+    a <- ia[d$continent[ia] == cn]; nl <- sum(d$continent == cn & d$Alpine == "Lowland"); npr <- sum(d$continent == cn & d$Alpine == "Perialpine")
+    st <- sort(table(as.character(d$strategy[a])), decreasing = TRUE); st <- st[st / length(a) >= 0.05]
+    st_txt <- paste(sprintf("%s %.0f%%", ifelse(names(st) %in% names(str_lab), str_lab[names(st)], tolower(names(st))), 100 * st / length(a)), collapse = ", ")
+    r <- rng[a]; ok <- !is.na(r) & r != "Other"
+    top <- if (any(ok)) { k <- sort(tapply(cl[a][ok], r[ok], function(x) length(unique(x))), decreasing = TRUE); k <- k[seq_len(min(CFG$box_n_ranges, length(k)))]
+                          sprintf("%s (%d)", names(k), as.integer(k)) } else character(0)                          # range (alpine clusters)
+    st_all <- table(factor(as.character(d$strategy[a])))
+    data.frame(continent = cn, clon = median(d$lon[a]), clat = median(d$lat[a]), north = cn %in% north_cont,
+               n_alp = length(a), n_cl = length(unique(cl[a])), n_low = nl, n_peri = npr,
+               strategies = paste(sprintf("%s=%d", names(st_all), as.integer(st_all)), collapse = ";"), ranges = paste(top, collapse = ";"),
+               body = paste(c(sprintf("%d alpine (%d clusters), %d lowland", length(a), length(unique(cl[a])), nl), st_txt, paste(top, collapse = ", ")), collapse = " | "), stringsAsFactors = FALSE)
+  }))
+  if (!is.null(map_boxes) && nrow(map_boxes)) {                                             # evenly spread along each band, in the order of the continents' longitudes
+    map_boxes <- map_boxes[order(!map_boxes$north, map_boxes$clon), ]; map_boxes$lon <- map_boxes$xmin <- map_boxes$xmax <- map_boxes$wrap <- NA_real_
+    for (nb in c(TRUE, FALSE)) { w <- which(map_boxes$north == nb); k <- length(w); if (k) map_boxes$lon[w] <- -180 + (seq_len(k) - 0.5) * 360 / k }
+    for (nb in c(TRUE, FALSE)) { w <- which(map_boxes$north == nb); k <- length(w); if (k) { map_boxes$wrap[w] <- floor(((CFG$fig_width - 0.8) / k - 0.35) / 0.064);          # characters per line of the range list (card width / character width)
+                                                         map_boxes$xmin[w] <- -180 + (seq_len(k) - 1) * 360 / k + 4; map_boxes$xmax[w] <- -180 + seq_len(k) * 360 / k - 4 } }
+    map_boxes$ymin <- ifelse(map_boxes$north, CFG$map_ylim[2] + 2.5, CFG$map_ylim[1] - box_band + 2.5); map_boxes$ymax <- map_boxes$ymin + box_band - 5
+  }
+  if (!is.null(map_boxes) && nrow(map_boxes)) { write.csv(map_boxes, file.path(out_folder, "map_continent_boxes.csv"), row.names = FALSE); message("Map boxes:\n", paste(sprintf("  %s: %s", map_boxes$continent, gsub("\n", " | ", map_boxes$body)), collapse = "\n")) }
+}
+world <- map_data("world"); world <- world[world$region != "Antarctica", ]
+has_boxes <- !is.null(map_boxes) && nrow(map_boxes) > 0
+map_yl <- CFG$map_ylim + if (has_boxes) c(-box_band * any(!map_boxes$north), box_band * any(map_boxes$north)) else 0
 n_outside <- sum(d$lat < CFG$map_ylim[1] | d$lat > CFG$map_ylim[2])
 if (n_outside > 0) message(n_outside, " samples fall outside the map latitude window (CFG$map_ylim)")
 
 pA <- ggplot() +
+  (if (has_boxes) annotate("rect", xmin = -180, xmax = 180, ymin = c(map_yl[1], CFG$map_ylim[2]), ymax = c(CFG$map_ylim[1], map_yl[2]), fill = "grey97", colour = NA) else NULL) +
   geom_polygon(data = world, aes(long, lat, group = group),
                fill = "grey93", colour = "grey75", linewidth = 0.15) +
   # lowland first, then perialpine, alpine on top so the (few) alpine points are not hidden
@@ -212,12 +319,19 @@ pA <- ggplot() +
              size = CFG$pt_size[["Lowland"]], alpha = CFG$pt_alpha[["Lowland"]], shape = 16) +
   geom_point(data = filter(d, Alpine == "Perialpine"), aes(lon, lat, colour = Alpine),
              size = CFG$pt_size[["Perialpine"]], alpha = CFG$pt_alpha[["Perialpine"]], shape = 16) +
+  (if (CFG$pt_halo > 0) geom_point(data = filter(d, Alpine == "Alpine"), aes(lon, lat), colour = "white", size = CFG$pt_size[["Alpine"]] + CFG$pt_halo, shape = 16) else NULL) +
   geom_point(data = filter(d, Alpine == "Alpine"), aes(lon, lat, colour = Alpine),
              size = CFG$pt_size[["Alpine"]], alpha = CFG$pt_alpha[["Alpine"]], shape = 16) +
+  (if (has_boxes) lapply(seq_len(nrow(map_boxes)), function(i) annotation_custom(ggplotGrob(box_card(map_boxes[i, ])), xmin = map_boxes$xmin[i], xmax = map_boxes$xmax[i], ymin = map_boxes$ymin[i], ymax = map_boxes$ymax[i])) else NULL) +
   scale_colour_manual(values = CFG$cols, labels = grp_labels, name = NULL) +
-  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  # the colours of the strategy bars of the continent cards, as a second legend (points far outside the map: only the legend shows)
+  (if (has_boxes) geom_point(data = data.frame(lon = -999, lat = -999, k = factor(names(strat_cols), levels = names(strat_cols))), aes(lon, lat, fill = k), shape = 22, size = 0) else NULL) +
+  (if (has_boxes) scale_fill_manual(values = strat_cols, labels = strat_lab, name = "Sequencing strategy\n(alpine samples)") else NULL) +
+  (if (has_boxes) guides(fill = guide_legend(override.aes = list(size = 5, colour = NA), order = 2, nrow = 1)) else NULL) +
+  guides(colour = guide_legend(override.aes = list(size = 4, alpha = 1), order = 1)) +
   # not coord_quickmap: the panel fills the full width, so A, B and C share the same edges
-  coord_cartesian(xlim = c(-180, 180), ylim = CFG$map_ylim, expand = FALSE) +
+  coord_cartesian(xlim = c(-180, 180), ylim = map_yl, expand = FALSE) +
+  scale_y_continuous(breaks = seq(-50, 50, 50)) +
   labs(tag = "A", x = "Longitude", y = "Latitude") +
   theme_fig + theme(legend.position = "bottom")
 

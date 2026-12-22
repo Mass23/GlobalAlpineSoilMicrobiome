@@ -274,10 +274,10 @@ get_legend <- function(p, pos = "top") {
 # every row (NULL = equal widths; a row with one panel uses the full width)
 assemble_fig <- function(file, rows, leg, caption, width, height, row_heights = rep(1, length(rows)), row_widths = NULL) {
   nr <- length(rows)
-  cap_lines <- strwrap(caption, 165)
-  png(file, width = width, height = height, units = "in", res = 300)
+  cap_lines <- strwrap(caption, 165); cap_h <- 0.19 * length(cap_lines) + 0.35                 # inches: the caption gets its own room on top of `height`
+  png(file, width = width, height = height + cap_h, units = "in", res = 300)
   grid.newpage()
-  pushViewport(viewport(layout = grid.layout(nr + 2, 1, heights = unit.c(unit(0.45, "in"), unit(row_heights, "null"), unit(0.17 * length(cap_lines) + 0.2, "in")))))
+  pushViewport(viewport(layout = grid.layout(nr + 2, 1, heights = unit.c(unit(0.45, "in"), unit(row_heights, "null"), unit(cap_h, "in")))))
   if (!is.null(leg)) { pushViewport(viewport(layout.pos.row = 1)); grid.draw(leg); popViewport() }
   for (i in seq_len(nr)) {
     k <- length(rows[[i]]); w <- if (!is.null(row_widths) && length(row_widths) >= i && !is.null(row_widths[[i]])) row_widths[[i]] else rep(1, k)
@@ -1396,19 +1396,97 @@ leg_cell <- function(p) {                                                       
   g <- get_legend(p + theme(legend.title = element_text(size = 10), legend.text = element_text(size = 10)), "right")
   ggplot() + annotation_custom(g, xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = Inf) + theme_void()
 }
+# D (v2026-12-22): clustered heatmap of the mountain ranges (replaces the network in the main figure; the network stays in Supplementary Figure 7).
+# Rows / columns = the ranges of the network, ordered by a hierarchical clustering (average linkage) of the median dissimilarities between ranges (dendrogram on top).
+# Below the diagonal: the median Bray-Curtis dissimilarity of the pairs of alpine clusters of two ranges (value_col; adjusted for depth / unmapped / strategy);
+# diagonal: the same within a range (pairs of clusters of the same range; outlined, value printed); above the diagonal: the median geographic distance of those pairs.
+# Colours are computed here (one identity fill scale), the two colour bars come from small dummy plots (heat_legend).
+heat_pal_d <- function(n) hcl.colors(n, "YlGnBu")                                         # low dissimilarity (similar) = dark blue, high = pale yellow
+heat_pal_g <- colorRampPalette(c("grey97", "grey30"))
+heat_data <- function(value_col) {
+  K <- length(reg_all); cs <- cell_stats[cell_stats$ra %in% reg_all & cell_stats$rb %in% reg_all, ]
+  M <- matrix(NA_real_, K, K, dimnames = list(reg_all, reg_all)); G <- M
+  for (i in seq_len(nrow(cs))) { M[cs$ra[i], cs$rb[i]] <- M[cs$rb[i], cs$ra[i]] <- cs[[value_col]][i]; G[cs$ra[i], cs$rb[i]] <- G[cs$rb[i], cs$ra[i]] <- cs$median_km[i] }
+  Moff <- M; diag(Moff) <- NA; Mf <- Moff; Mf[is.na(Mf)] <- max(Moff, na.rm = TRUE); diag(Mf) <- 0
+  hc <- hclust(as.dist(Mf), method = "average"); ord <- reg_all[hc$order]
+  # within vs between: per range, the within-range median against the median of its medians with the other ranges
+  wb <- data.frame(region = reg_all, within = diag(M), between = apply(Moff, 1, median, na.rm = TRUE))
+  list(M = M, G = G, hc = hc, ord = ord, wb = wb)
+}
+dendro_segs <- function(hc, y0, y1) {                                                       # the dendrogram of hc as segments: leaves at x = 1..K (in hc$order), heights mapped to y0..y1
+  pos <- integer(length(hc$order)); pos[hc$order] <- seq_along(hc$order)
+  h <- hc$height; hmin <- min(h) - 0.08 * diff(range(c(h, h + 1e-9))); hy <- function(v) y0 + (v - hmin) / (max(h) - hmin) * (y1 - y0)
+  nx <- numeric(nrow(hc$merge)); ny <- numeric(nrow(hc$merge)); out <- list()
+  for (i in seq_len(nrow(hc$merge))) {
+    ch <- hc$merge[i, ]; cx <- ifelse(ch < 0, pos[abs(ch)], nx[pmax(ch, 1)]); cy <- ifelse(ch < 0, y0, ny[pmax(ch, 1)]); yi <- hy(h[i])
+    out[[i]] <- data.frame(x = c(cx, cx[1]), xend = c(cx, cx[2]), y = c(cy, yi), yend = c(yi, yi, yi))
+    nx[i] <- mean(cx); ny[i] <- yi
+  }
+  bind_rows(out)
+}
+heat_plot <- function(value_col, tag) {
+  H <- heat_data(value_col); K <- length(H$ord); ix <- setNames(seq_len(K), H$ord)
+  cells <- expand.grid(a = H$ord, b = H$ord, stringsAsFactors = FALSE)
+  cells$x <- ix[cells$b]; cells$y <- K + 1 - ix[cells$a]                                   # row a from the top, column b from the left
+  cells$part <- ifelse(ix[cells$b] < ix[cells$a], "lower", ifelse(ix[cells$b] == ix[cells$a], "diag", "upper"))
+  cells$d <- H$M[cbind(cells$a, cells$b)]; cells$g <- H$G[cbind(cells$a, cells$b)]
+  lim_d <- range(H$M, na.rm = TRUE); lim_g <- range(log10(pmax(H$G[upper.tri(H$G)], 1)), na.rm = TRUE)
+  col_d <- function(v) heat_pal_d(101)[1 + round(100 * pmin(pmax((v - lim_d[1]) / diff(lim_d), 0), 1))]
+  col_g <- function(v) heat_pal_g(101)[1 + round(100 * pmin(pmax((log10(pmax(v, 1)) - lim_g[1]) / max(diff(lim_g), 1e-9), 0), 1))]
+  cells$fill <- ifelse(cells$part == "upper", col_g(cells$g), col_d(cells$d)); cells$fill[is.na(cells$fill) | (cells$part != "upper" & is.na(cells$d)) | (cells$part == "upper" & is.na(cells$g))] <- "grey88"
+  dg <- cells[cells$part == "diag" & is.finite(cells$d), ]
+  dg$txt <- sub("^0", "", sprintf("%.2f", dg$d)); dg$tcol <- ifelse((dg$d - lim_d[1]) / diff(lim_d) < 0.45, "white", "black")
+  # the colour of a range as in C (main ranges) or a pale tint of its continent, in a strip left of the rows and above the columns
+  rc <- setNames(net_nodes$col, net_nodes$region)[H$ord]
+  strip <- rbind(data.frame(x = -0.1, y = K + 1 - seq_len(K), fill = rc), data.frame(x = seq_len(K), y = K + 1.1, fill = rc))
+  nk <- setNames(net_nodes$n, net_nodes$region)[H$ord]; mainr <- setNames(net_nodes$main, net_nodes$region)[H$ord]
+  labs_y <- data.frame(y = K + 1 - seq_len(K), lab = sprintf("%s (%d)", H$ord, nk), main = mainr)
+  den <- dendro_segs(H$hc, K + 1.75, K + 1.75 + 0.22 * K)
+  reg <- net_reg(value_col)
+  sub_txt <- sprintf("Below the diagonal: dissimilarity between ranges; diagonal: within a range (lower than with the other ranges in %d of %d ranges); above: geographic distance%s",
+                     sum(H$wb$within < H$wb$between, na.rm = TRUE), sum(is.finite(H$wb$within) & is.finite(H$wb$between)),
+                     if (!is.null(reg)) sprintf(".\nBetween ranges, dissimilarity vs log distance: slope %+.3f per 10-fold distance [%+.3f, %+.3f], p %s (%d pairs of ranges)", reg$stats$slope_per_10fold, reg$stats$lo, reg$stats$hi, pfmt(reg$stats$p), reg$stats$pairs_of_ranges) else "")
+  attr_out <- list(lim_d = lim_d, lim_g = lim_g, wb = H$wb, ord = H$ord)
+  p <- ggplot() +
+    geom_tile(data = cells, aes(x, y, fill = fill), colour = "white", linewidth = 0.25) +
+    geom_tile(data = dg, aes(x, y), fill = NA, colour = "black", linewidth = 0.5) +
+    geom_text(data = dg, aes(x, y, label = txt, colour = tcol), size = 2.1, fontface = "bold") +
+    geom_tile(data = strip, aes(x, y, fill = fill), width = ifelse(strip$x < 0, 0.6, 1), height = ifelse(strip$x < 0, 1, 0.6), colour = "grey30", linewidth = 0.2) +
+    geom_segment(data = den, aes(x, y, xend = xend, yend = yend), linewidth = 0.4, colour = "grey25") +
+    geom_text(data = labs_y, aes(x = -0.55, y = y, label = lab, fontface = ifelse(main, "bold", "plain")), hjust = 1, size = 2.9) +
+    geom_text(data = data.frame(x = seq_len(K), lab = H$ord), aes(x = x, y = 0.35, label = lab), angle = 50, hjust = 1, vjust = 1, size = 2.6) +
+    scale_fill_identity() + scale_colour_identity() +
+    coord_fixed(clip = "off", xlim = c(0.5, K + 0.5), ylim = c(0.5, K + 1.75 + 0.22 * K), expand = FALSE) +
+    labs(tag = tag, subtitle = sub_txt, x = NULL, y = NULL) + theme_fig +
+    theme(panel.grid = element_blank(), panel.border = element_blank(), axis.text = element_blank(), axis.ticks = element_blank(),
+          plot.subtitle = element_text(size = 8.5, colour = "grey25", lineheight = 1.1), plot.margin = margin(5, 10, 95, 215))
+  attr(p, "heat") <- attr_out
+  p
+}
+heat_legend <- function(p) {                                                                 # the two colour bars of the heatmap as a panel of its own
+  a <- attr(p, "heat"); dd <- data.frame(x = 1, y = 1)
+  ld <- get_legend(ggplot(dd, aes(x, y, fill = y)) + geom_tile() + scale_fill_gradientn(colours = heat_pal_d(50), limits = a$lim_d, name = "Median Bray-Curtis\ndissimilarity of the pairs\nof alpine clusters\n(below the diagonal and\ndiagonal; adjusted for\ndepth / unmapped /\nstrategy, not for distance)") +
+                     guides(fill = guide_colourbar(title.position = "top", barwidth = unit(0.2, "in"), barheight = unit(1.9, "in"))) + theme_bw(base_size = 10), "right")
+  br <- c(100, 300, 1000, 3000, 10000, 30000); br <- br[log10(br) >= a$lim_g[1] - 0.01 & log10(br) <= a$lim_g[2] + 0.01]
+  lg <- get_legend(ggplot(dd, aes(x, y, fill = y)) + geom_tile() + scale_fill_gradientn(colours = heat_pal_g(50), limits = a$lim_g, breaks = log10(br), labels = scales::comma(br), name = "Median geographic\ndistance (km; above\nthe diagonal)") +
+                     guides(fill = guide_colourbar(title.position = "top", barwidth = unit(0.2, "in"), barheight = unit(1.5, "in"))) + theme_bw(base_size = 10), "right")
+  ggplot() + annotation_custom(ld, xmin = 0, xmax = 1, ymin = 0.45, ymax = 1) + annotation_custom(lg, xmin = 0, xmax = 1, ymin = 0, ymax = 0.42) +
+    scale_x_continuous(limits = c(0, 1)) + scale_y_continuous(limits = c(0, 1)) + theme_void()
+}
 L_main <- NULL; pD <- NULL; pD_leg <- NULL
 if (!is.null(cell_stats) && length(reg_all) >= 3) {
   L_main <- net_layout("median_adj")
   message(sprintf("Range network: %d ranges (%d named, %d of them main ranges), %d edges (the %d most similar ranges of each + the minimum spanning tree); the two MDS axes show %.0f%% of the variation of the median dissimilarities",
                   length(reg_all), sum(net_nodes$named), sum(net_nodes$main), L_main$n_edges, CFG$net_k, 100 * L_main$share))
-  pD <- net_plot(L_main, "D", "Median Bray-Curtis\ndissimilarity of the pairs\nof clusters between\nranges (adjusted for\ndepth / unmapped /\nstrategy, not for\ndistance)", inset = "median_adj")
+  pD <- heat_plot("median_adj", "D")                                                          # the network: Supplementary Figure 7
+  write.csv(attr(pD, "heat")$wb, out_t("range_within_between.csv"), row.names = FALSE)
   reg_tab <- bind_rows(lapply(c("median", "median_adj", "median_adj_space"), function(vc) { r <- net_reg(vc); if (is.null(r)) NULL else r$stats }))
   if (nrow(reg_tab)) {
     write.csv(reg_tab, out_t("range_distance_regression.csv"), row.names = FALSE)
     for (i in seq_len(nrow(reg_tab))) message(sprintf("Range pairs, %s dissimilarity vs distance: slope %s per 10-fold distance [%s, %s], p %s, R2 %.2f (%d pairs of %d ranges)", c(median = "raw median", median_adj = "adjusted (depth / unmapped)", median_adj_space = "adjusted (also distance)")[[reg_tab$value[i]]],
                                               fmt(reg_tab$slope_per_10fold[i]), fmt(reg_tab$lo[i]), fmt(reg_tab$hi[i]), pfmt(reg_tab$p[i]), reg_tab$r2[i], reg_tab$pairs_of_ranges[i], reg_tab$ranges[i]))
   }
-  pD_leg <- leg_cell(pD)
+  pD_leg <- heat_legend(pD)
 } else message("Range network: fewer than 3 ranges: panel D is left out")
 
 stat_txt <- paste("Statistics: one linear regression per metric on the pairs of all replicates with a group x distance interaction (distance centred at the reference distance); the stars are the tests of its terms (level at the reference distance and rise per 10-fold distance of A = alpine, ", if ("Perialpine" %in% CFG$groups) "P = perialpine, " else "", "L = lowland; A-L = alpine minus lowland), with standard errors that are cluster-robust for pair data (pairs sharing a cluster are dependent; Aronow et al. 2015; the clusters are the independent units); *** p < 0.001, ** p < 0.01, * p < 0.05, ns; not adjusted for multiple tests. All coefficients: tables/model_coefficients.csv.")
@@ -1422,7 +1500,7 @@ caption <- paste(
           CFG$umap_top_otus, CFG$umap_pcs, format(sum(nm$group == "Alpine"), big.mark = ","), region_kind, format(sum(nm$group == "Lowland"), big.mark = ",")),
   umap_cap,
   if (nzchar(excl_txt)) excl_txt,
-  if (!is.null(pD)) sprintf("D: network of the mountain ranges (%s; %d ranges; colours as in C for the %d main ranges, named in bold; the other ranges are pale tints of the colour of their continent and are named if they have at least 3 clusters; size of a node = number of alpine clusters). The nodes are placed by classical multidimensional scaling of the median Bray-Curtis dissimilarity of all pairs of alpine clusters of two ranges (%d replicates of one random alpine sample per cluster; every pair of clusters has one value, the mean over the replicates, so that every cluster counts equally), adjusted to the median differences in sequencing depth and unmapped proportion but NOT for geographic distance: ranges with similar communities lie close together, distance included (the two axes show %.0f%% of the variation; the dissimilarities are first reduced by a common floor so that their differences, not their common level, place the nodes, and nodes that overlap are moved slightly apart). Edges: every range linked to its %d most similar ranges and the minimum spanning tree, coloured by the median dissimilarity. Supplementary Figure 7 also shows the dissimilarity at the same geographic distance. Inset (placed where there is room): the median dissimilarity of every pair of ranges (with at least 5 pairs of clusters) against the median distance of their clusters, with the regression line and its 95%% interval; standard errors cluster-robust for pairs of ranges (a range is in many pairs; tables/range_distance_regression.csv).", region_kind, length(reg_all), length(top_ranges), CFG$n_rep, 100 * L_main$share, CFG$net_k))
+  if (!is.null(pD)) sprintf("D: the mountain ranges (%s; %d ranges with at least %d alpine clusters; the number of clusters in brackets; the %d main ranges in bold, with their colours of C in the strips; the other ranges a pale tint of the colour of their continent), ordered by a hierarchical clustering (average linkage) of the median dissimilarities between ranges (dendrogram on top). Below the diagonal: the median Bray-Curtis dissimilarity of all pairs of alpine clusters of two ranges (%d replicates of one random alpine sample per cluster; every pair of clusters has one value, the mean over the replicates, so that every cluster counts equally), adjusted to the median differences in sequencing depth and unmapped proportion and to the most frequent pair of sequencing strategies but NOT for geographic distance; diagonal (outlined, value printed): the same for the pairs of clusters within a range; above the diagonal: the median geographic distance of the same pairs of clusters (grey: no pairs). Subtitle: the number of ranges whose within-range dissimilarity is below the median of their dissimilarities with the other ranges (tables/range_within_between.csv), and the regression of the median dissimilarity of every pair of ranges (with at least 5 pairs of clusters) on the log10 median distance of their clusters, with standard errors cluster-robust for pairs of ranges (a range is in many pairs; tables/range_distance_regression.csv). The network of the ranges, without and with an adjustment for distance: Supplementary Figure 7.", region_kind, length(reg_all), CFG$net_min_clusters, length(top_ranges), CFG$n_rep))
 rows3 <- list(list(pA, pB), list(pC, pC_leg)); if (!is.null(pD)) rows3[[3]] <- list(pD, pD_leg)
 assemble_fig(file.path(out_folder, "fig3_distance_decay.png"), rows3, get_legend(pA), caption, width = 14, height = if (is.null(pD)) 17 else 25, row_heights = c(1, 1.7, 1.7)[seq_along(rows3)],
              row_widths = list(NULL, c(2, 1), c(3, 1)))
