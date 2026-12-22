@@ -10,6 +10,7 @@ DATA = config["data_folder"].rstrip("/")
 RESULTS = config.get("results_folder", os.path.join(os.path.dirname(DATA), "results")).rstrip("/")
 
 CHELSA_CSV = f"{DATA}/chelsa_data.csv"
+CHELSA_FUTURE_CSV = f"{DATA}/chelsa_future.csv"     # 30-yr climatologies per point x scenario x period (script 6 projections)
 SOIL_CSV = f"{DATA}/soilgrids_data.csv"
 OTHER_CSV = f"{DATA}/other_data.csv"
 
@@ -123,7 +124,8 @@ rule analysis_step_6:
     input:
         table=SAMPLE_DATA_FILTERED,
         env=ALL_DATA_CSV,
-        biom=FILTERED_BIOM
+        biom=FILTERED_BIOM,
+        future=CHELSA_FUTURE_CSV
     output:
         DONE_6
     conda:
@@ -133,7 +135,7 @@ rule analysis_step_6:
         out_folder=os.path.dirname(DONE_6)
     shell:
         """
-        Rscript scripts/6_alpine_specialist_otus.R {input.table} {input.env} {input.biom} {params.out_folder}
+        Rscript scripts/6_alpine_specialist_otus.R {input.table} {input.env} {input.biom} {params.out_folder} {input.future}
         """
 
 
@@ -296,12 +298,13 @@ rule download_chelsa:
     input:
         DATA_POINTS
     output:
-        CHELSA_CSV
+        data=CHELSA_CSV,
+        future=CHELSA_FUTURE_CSV
     conda:
         "envs/chelsa/environment.yml"
     shell:
         """
-        python3 scripts/download_chelsa.py {input} {output}
+        python3 scripts/download_chelsa.py {input} {output.data} {output.future}
         """
 
 # Soil is fetched for the samples of lowland_sets.csv with subset_any = yes only (the others stay NA).

@@ -9,6 +9,12 @@ Reads   data/points.csv                               columns lat, lon, sample_d
 Run     python3 download_chelsa.py [points.csv chelsa_data.csv]   (Snakemake passes the two paths; the
         provenance file and the tmp/ cache are written next to the output)
 Writes  data/climate/chelsa_climate.csv               points + bio01..bio19 fcf fgd scd clt ... vpd
+        chelsa_future.csv (next to the output)        per unique point (lat, lon) x scenario x period: the
+                                                      annual variables bio01..bio19 fcf fgd scd as 30-yr
+                                                      climatologies, the median of the 5 GCMs, for SSP1-2.6,
+                                                      SSP3-7.0, SSP5-8.5 x 2041-2070, 2071-2100, plus the
+                                                      1981-2010 baseline (scenario "historical"); used by the
+                                                      species distribution models of script 6
         data/climate/chelsa_climate_provenance.csv    per point x variable: source, anchors, files
         data/tmp/chelsa_plan.csv                      unique CHELSA files the run reads
         data/tmp/chelsa_cache.jsonl                   sampled values; lets an interrupted run resume
@@ -67,6 +73,9 @@ OUT_CSV = PROJECT_DIR / "data/chelsa_data.csv"
 if len(sys.argv) >= 3:                     # Snakemake: download_chelsa.py <points.csv> <chelsa_data.csv>
     POINTS_CSV, OUT_CSV = Path(sys.argv[1]), Path(sys.argv[2])
 PROV_CSV = OUT_CSV.with_name("chelsa_data_provenance.csv")      # next to the output
+FUTURE_CSV = OUT_CSV.with_name("chelsa_future.csv")             # next to the output (script 6: projections)
+if len(sys.argv) >= 4:
+    FUTURE_CSV = Path(sys.argv[3])
 TMP_DIR = OUT_CSV.parent / "tmp"
 PLAN_CSV = TMP_DIR / "chelsa_plan.csv"
 CACHE_JSONL = TMP_DIR / "chelsa_cache.jsonl"
@@ -88,6 +97,9 @@ ALL_VARS = BIO_VARS + MONTHLY_VARS
 
 BASELINE = (1981, 2010)
 FUTURE_PERIODS = [(2011, 2040), (2041, 2070), (2071, 2100)]
+# projections for the species distribution models (script 6): annual variables only, per scenario and period
+PROJ_SSPS = ["ssp126", "ssp370", "ssp585"]
+PROJ_PERIODS = [(2041, 2070), (2071, 2100)]
 ALIASES = {"pet": ["pet_penman", "pet"]}      # spellings used in CHELSA folder / file names
 
 KELVIN_VARS = {"tas", "tasmax", "tasmin"}      # monthly files store K (offset 0): converted to degC
@@ -314,8 +326,9 @@ class Resolver:
                 if "_ssp" not in norm(k) and rx.search(norm(Path(k).name))]
         return self._pick(hits, f"{var} {month:02d} {a}-{b}")
 
-    def _ssp_keys(self, products, var, period, month=None, name_ok=None):
+    def _ssp_keys(self, products, var, period, month=None, name_ok=None, ssp=None):
         a, b = period
+        ssp = ssp or SSP
         files = self.c.tifs(products, var)
         name_ok = name_ok or (lambda n: re.search(f"_{var_pattern(var)}_", n))
         keys, missing = [], []
@@ -324,13 +337,13 @@ class Resolver:
 
             def ok(k):
                 n, base = norm(k), norm(Path(k).name)
-                if f"_{SSP}_" not in n or gtok not in n or f"_{a}_{b}_" not in n:
+                if f"_{ssp}_" not in n or gtok not in n or f"_{a}_{b}_" not in n:
                     return False
                 if not name_ok(base):
                     return False
                 return month is None or f"_{month:02d}_" in base
 
-            k = self._pick([k for k in files if ok(k)], f"{var} {g} {SSP} {a}-{b} m{month}")
+            k = self._pick([k for k in files if ok(k)], f"{var} {g} {ssp} {a}-{b} m{month}")
             if k:
                 keys.append(k)
             else:
@@ -627,6 +640,25 @@ def main() -> int:
                 need_vars.setdefault(k, set()).add(var)
         plans.append(p)
 
+    # the projections of script 6: every unique point x annual variable x scenario x period (+ the 1981-2010 baseline)
+    pts_u = sorted({coord_key(lon[i], lat[i]) for i in range(len(df))})
+    fut_plan = {}
+    for var in BIO_VARS:
+        base = resolver._baseline_key(var)
+        fut_plan[("historical", "1981-2010", var)] = [base] if base else []
+        for ssp in PROJ_SSPS:
+            for per in PROJ_PERIODS:
+                keys, note = resolver._ssp_keys(["bioclim", "climatologies"], var, per, None, None, ssp)
+                fut_plan[(ssp, f"{per[0]}-{per[1]}", var)] = keys
+                if note:
+                    log.warning("projection %s %s %s: %s", var, ssp, per, note)
+    for (_, _, var), keys in fut_plan.items():
+        for k in keys:
+            need.setdefault(k, set()).update(pts_u)
+            need_vars.setdefault(k, set()).add(var)
+    log.info("projections: %d scenario x period combinations, %d files", len(PROJ_SSPS) * len(PROJ_PERIODS) + 1,
+             len({k for ks in fut_plan.values() for k in ks}))
+
     log.info("values to fill: %s", dict(Counter(src.kind.split("_")[0] for p in plans if p is not None for src in p.values())))
     log.info("plan: %d unique GeoTIFFs", len(need))
     pd.DataFrame(
@@ -695,6 +727,23 @@ def main() -> int:
         out[v] = np.round(cols[v], 4)
     out.to_csv(OUT_CSV, index=False, na_rep="NA")
     pd.DataFrame(prov).to_csv(PROV_CSV, index=False)
+
+    # projections: one row per unique point x scenario x period, the median over the GCMs
+    rows = []
+    combos = sorted({(s_, p_) for (s_, p_, _) in fut_plan})
+    for ck in pts_u:
+        lo_, la_ = (float(x) for x in ck.split(","))
+        for ssp, per in combos:
+            r = {"lat": la_, "lon": lo_, "scenario": ssp, "period": per}
+            for var in BIO_VARS:
+                vals = [v for v in (cache.get(k, ck) for k in fut_plan[(ssp, per, var)]) if v is not None]
+                r[var] = round(float(np.median(vals)), 4) if vals else np.nan
+                r[f"n_gcm_{var}"] = len(vals) if ssp != "historical" else None
+            rows.append(r)
+    fut = pd.DataFrame(rows)
+    fut = fut[[c for c in fut.columns if not c.startswith("n_gcm_")] + ["n_gcm_bio01"]]   # one count column is enough
+    fut.to_csv(FUTURE_CSV, index=False, na_rep="NA")
+    log.info("wrote %s (%d points x %d scenario-periods)", FUTURE_CSV, len(pts_u), len(combos))
     log.info("wrote %s and %s", OUT_CSV, PROV_CSV)
 
     empty = [v for v in ALL_VARS if out[v].isna().all()]

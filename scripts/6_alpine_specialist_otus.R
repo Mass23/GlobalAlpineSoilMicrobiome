@@ -63,6 +63,7 @@ env_table     <- if (length(args) >= 2) as.character(args[2]) else file.path(res
 filtered_biom <- if (length(args) >= 3) as.character(args[3]) else
   file.path(data_folder, "microbeatlas", "otuTable_soilCurated_OTU97_nextMAPrelease_filtered.biom")
 out_folder    <- if (length(args) >= 4) as.character(args[4]) else file.path(results_default, "6_alpine_specialist_otus")
+future_csv    <- if (length(args) >= 5) as.character(args[5]) else file.path(data_folder, "chelsa_future.csv")     # CHELSA 2041-2070 / 2071-2100 climatologies (download_chelsa.py)
 
 CFG <- list(
   sample_file = sample_table, env_file = env_table, biom_file = filtered_biom,
@@ -85,9 +86,17 @@ CFG <- list(
   gmba_path = file.path(data_folder, "GMBA"), range_level = NA, range_max_km = 50, min_range_clusters = 3,   # the mountain ranges (as in script 3); a range needs at least this many alpine clusters
   split_units = TRUE,                      # the units of the draws: an alpine cluster is split by mountain range and a lowland cluster by 5-degree cell (FALSE: one unit per cluster)
   max_per_cluster = 10, min_n = 150, min_depth_n = 100, max_lowland_ref = 2000, n_range_labels = 6,
-  cols = c(Alpine = "#2C5F9E", Lowland = "#7A9A7E")
+  cols = c(Alpine = "#2C5F9E", Lowland = "#7A9A7E"),
+  # species distribution models of the specialists (panels C-E; see section 6)
+  sdm = TRUE, sdm_learners = c("glm", "lasso", "gam", "rf", "gbm", "nnet"),   # stacked by a ridge regression on their out-of-fold predictions
+  sdm_folds = 5, sdm_max_per_cluster = 10, sdm_min_presences = 20, sdm_min_clusters = 5, sdm_max_otus = 300,   # an OTU needs this many presences in this many clusters; at most sdm_max_otus (the most frequent)
+  sdm_climate = c("^bio[0-9]{2}$", "^(fcf|fgd|scd)$"),                      # the climate predictors: the annual CHELSA variables, which have future layers (not the sampling-month variables)
+  sdm_var_order = c("bio01", "bio12", "scd", "fgd", "bio04", "bio15", "bio05", "bio06", "bio10", "bio11", "bio17", "bio18", "bio19", "bio14", "bio13", "bio16", "bio02", "bio03", "bio07", "bio08", "bio09", "fcf"),
+  sdm_max_cor = 0.8,                                                         # of two variables with |r| above this, the earlier in sdm_var_order (then soil, terrain) is kept
+  sdm_trees = 500, sdm_perm = 2, sdm_pd_n = 300, sdm_pd_grid = 25, sdm_min_auc = 0.7, sdm_top_vars = 10, sdm_curve_vars = 4,
+  sdm_show_scen = c("ssp126 2071-2100", "ssp585 2071-2100"), sdm_heat_phyla = 5, sdm_soc = "^soc", sdm_soc_change = c(-0.2, 0.2), nthreads = 4
 )
-if (TEST_MODE) { out_folder <- paste0(out_folder, "_TEST"); CFG$n_draws <- 2; CFG$nperm <- 29; CFG$lowland_reps <- 2; CFG$k_space <- 15 }
+if (TEST_MODE) { out_folder <- paste0(out_folder, "_TEST"); CFG$n_draws <- 2; CFG$nperm <- 29; CFG$lowland_reps <- 2; CFG$k_space <- 15; CFG$sdm_max_otus <- 10; CFG$sdm_trees <- 150; CFG$sdm_perm <- 1 }
 dir.create(file.path(out_folder, "tables"), recursive = TRUE, showWarnings = FALSE)
 out_t <- function(...) file.path(out_folder, "tables", ...)
 set.seed(1)
@@ -501,7 +510,7 @@ if (!is.null(rng_est)) { rp <- rng_est[order(rng_est$est), ]; rp <- rp[rp$range 
 pCont <- ggplot(cont_sum, aes(factor(continents, levels = 1:4, labels = c("1", "2", "3", "4+")), share, fill = set)) + geom_col(position = position_dodge(width = 0.8), width = 0.75, colour = "grey30", linewidth = 0.2) +
   scale_fill_manual(values = c("Alpine specialists" = "#C0392B", "Other alpine OTUs" = "grey70"), name = NULL) + scale_y_continuous(labels = scales::percent) + labs(x = "Continents occupied", y = "Share of the OTUs", title = "How widespread?") + theme_s + theme(legend.position = "bottom", legend.text = element_text(size = 7), plot.title.position = "plot") + guides(fill = guide_legend(nrow = 2))
 
-## ---- 6. Panel C: CLR abundance of the specialists along the season and the soil depth -----------------------------------------------------------------------
+## ---- 5b. Supplementary figure: CLR abundance of the specialists along the season and the soil depth -----------------------------------------------------------
 ds <- trimws(as.character(if ("Date_collected" %in% names(tab)) tab$Date_collected else env$sample_date))
 prec <- ifelse(grepl("^\\d{4}-\\d{2}-\\d{2}$", ds), "day", ifelse(grepl("^\\d{4}-\\d{2}$", ds), "month", "other")); dte <- suppressWarnings(as.Date(ifelse(prec == "day", ds, ifelse(prec == "month", paste0(ds, "-15"), NA)), format = "%Y-%m-%d"))
 doy <- as.integer(format(dte, "%j")); doy_al <- ifelse(tab$Latitude < 0, (doy + 182) %% 365, doy)
@@ -555,26 +564,253 @@ leg_plot <- ggplot(data.frame(part = factor(leg_levels, levels = leg_levels), x 
   scale_linewidth_manual(values = c(`TRUE` = 1.3, `FALSE` = 0.7), guide = "none") + theme_s + theme(legend.position = "bottom", legend.text = element_text(size = 7.5), legend.margin = margin(0, 0, 0, 0)) + guides(colour = guide_legend(nrow = 1, override.aes = list(linewidth = c(1.3, rep(0.7, length(leg_levels) - 1)))))
 leg_grob <- tryCatch({ g <- ggplotGrob(leg_plot); i <- grep("^guide-box", vapply(g$grobs, function(x) x$name, "")); i <- i[vapply(g$grobs[i], function(x) !inherits(x, "zeroGrob"), TRUE)]; if (length(i)) g$grobs[[i[1]]] else NULL }, error = function(e) NULL)
 
-## ---- 7. Figure -----------------------------------------------------------------------------------------------------------------------------------------------
-theme_s <- theme_s
+## ---- 6. Species distribution models of the alpine specialists (panels C, D, E) ---------------------------------------------------------------------------
+# For every specialist OTU with enough presences: presence / absence in the analysed samples (alpine + lowland replicates; at most sdm_max_per_cluster samples per
+# cluster, each cluster weighted equally) against climate (the annual CHELSA variables, which have future layers), soil and terrain, with log10 sequencing depth and the
+# sequencing strategy as detection covariates (predictions at the median alpine depth and the reference strategy). Several learners (sdm_learners: logistic GLM, lasso,
+# GAM, random forest, gradient boosting, neural net) are fitted in a spatial-block cross-validation (blocks = mountain range for alpine samples, 5-degree cell for lowland
+# samples; sdm_folds folds); their out-of-fold predictions are combined by a ridge regression with non-negative weights on the logit scale (a stacked ensemble, "super
+# learner"). The stack is evaluated out of fold (AUC, TSS) by refitting the ridge without each fold. Critical variables: permutation importance of the stack (drop of the
+# AUC when one variable is shuffled). Response curves: partial dependence of the stack over the observed range, averaged over the alpine samples. Projections: the stack at
+# every alpine unit with today's climate and with the CHELSA 2041-2070 and 2071-2100 climatologies (median of 5 GCMs; SSP1-2.6, SSP3-7.0, SSP5-8.5), soil and terrain
+# unchanged; change = future - present suitability, summarised per OTU over the units where it occurs today. Units whose future climate lies outside the training range of a
+# variable are flagged (extrapolation) and left out of the summaries. A soil organic carbon what-if (-20% / +20%) shows how sensitive the suitability is to a climate-driven
+# change of the soil that the projections do not include.
+auc_of <- function(y, p) { ok <- is.finite(p); y <- y[ok]; p <- p[ok]; n1 <- sum(y == 1); n0 <- sum(y == 0); if (n1 == 0 || n0 == 0) return(NA_real_); (sum(rank(p)[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0) }
+tss_of <- function(y, p) { ok <- is.finite(p); y <- y[ok]; p <- p[ok]; if (length(unique(y)) < 2) return(NA_real_); th <- sort(unique(quantile(p, seq(0.02, 0.98, 0.02)))); max(vapply(th, function(t) mean(p[y == 1] >= t) + mean(p[y == 0] < t) - 1, 1)) }
+lg <- function(p) qlogis(pmin(pmax(p, 1e-4), 1 - 1e-4))
+
+sdm_on <- isTRUE(CFG$sdm) && nrow(spec) >= 1
+fut <- NULL
+if (sdm_on && !is.null(future_csv) && file.exists(future_csv)) {
+  fut <- read.csv(future_csv, check.names = FALSE, stringsAsFactors = FALSE); fut <- fut[fut$scenario != "historical", , drop = FALSE]
+  message(sprintf("Future climate: %s (%d rows; scenarios %s; periods %s)", future_csv, nrow(fut), paste(sort(unique(fut$scenario)), collapse = ", "), paste(sort(unique(fut$period)), collapse = ", ")))
+} else if (sdm_on) message("No future climate file (5th argument / chelsa_future.csv): the models, importances and response curves are made, the projections are skipped")
+
+if (sdm_on) {
+  # the samples: the analysed alpine + lowland samples, at most sdm_max_per_cluster per cluster, weights = 1 / samples of the cluster (each cluster counts equally)
+  s_ix <- unlist(lapply(split(an_ix, cl_all[an_ix]), function(i) if (length(i) > CFG$sdm_max_per_cluster) sample(i, CFG$sdm_max_per_cluster) else i), use.names = FALSE); s_ix <- sort(s_ix)
+  s_w <- 1 / as.numeric(table(cl_all[s_ix])[cl_all[s_ix]]); s_w <- s_w / mean(s_w)
+  # the predictors: the annual climate variables (with future layers), soil, terrain; a correlation filter (|r| > sdm_max_cor) keeps the first of a pair in the order of sdm_var_order
+  pat <- c(CFG$sdm_climate, CFG$env_sets$Soil, CFG$env_sets$Terrain)
+  cand <- unique(unlist(lapply(pat, function(p) grep(p, names(env), value = TRUE)))); cand <- cand[vapply(env[cand], is.numeric, TRUE)]
+  cand <- cand[colMeans(is.na(env[s_ix, cand, drop = FALSE])) <= CFG$max_na]
+  ord <- c(intersect(CFG$sdm_var_order, cand), setdiff(cand, CFG$sdm_var_order)); E0 <- as.matrix(env[s_ix, ord, drop = FALSE])
+  for (j in seq_len(ncol(E0))) { x <- E0[, j]; x[is.na(x)] <- median(x, na.rm = TRUE); E0[, j] <- x }
+  E0 <- E0[, apply(E0, 2, sd) > 1e-8, drop = FALSE]; ord <- colnames(E0)
+  keep_v <- character(0); for (v in ord) { if (!length(keep_v) || all(abs(suppressWarnings(cor(E0[, v], E0[, keep_v, drop = FALSE]))) <= CFG$sdm_max_cor)) keep_v <- c(keep_v, v) }
+  sdm_vars <- keep_v; v_set <- ifelse(grepl(paste(CFG$sdm_climate, collapse = "|"), sdm_vars), "Climate", ifelse(grepl(paste(CFG$env_sets$Soil, collapse = "|"), sdm_vars), "Soil", "Terrain"))
+  message(sprintf("SDM predictors (%d of %d after the |r| <= %.2f filter): %s", length(sdm_vars), length(ord), CFG$sdm_max_cor, paste(sdm_vars, collapse = ", ")))
+  mu_v <- colMeans(E0[, sdm_vars, drop = FALSE]); sd_v <- apply(E0[, sdm_vars, drop = FALSE], 2, sd)
+  zsc <- function(M) sweep(sweep(as.matrix(M[, sdm_vars, drop = FALSE]), 2, mu_v), 2, sd_v, "/")
+  Zx <- zsc(E0); lr <- log10(tab$alpha_total_n_reads[s_ix]); lr_mu <- mean(lr); lr_sd <- sd(lr); lr_ref <- (median(log10(tab$alpha_total_n_reads[alp_ix])) - lr_mu) / lr_sd
+  st_lev <- levels(droplevels(strat_tab[s_ix])); st_ref <- st_lev[1]
+  D <- data.frame(Zx, lr = (lr - lr_mu) / lr_sd, check.names = FALSE); if (length(st_lev) > 1) D$strategy <- factor(as.character(strat_tab[s_ix]), levels = st_lev)
+  ref_tech <- function(Dn) { Dn$lr <- lr_ref; if (!is.null(D$strategy)) Dn$strategy <- factor(st_ref, levels = st_lev); Dn }
+  # spatial blocks -> folds: alpine samples by mountain range (or cluster when unassigned), lowland samples by 5-degree cell; the blocks are dealt to the folds in random order
+  blk <- ifelse(seq_along(s_ix) %in% which(s_ix %in% alp_ix), ifelse(!is.na(rng_tab[s_ix]) & rng_tab[s_ix] != "Other", paste("R", rng_tab[s_ix]), paste("C", cl_all[s_ix])), paste("L", floor(tab$Latitude[s_ix] / 5), floor(tab$Longitude[s_ix] / 5)))
+  ub <- sample(unique(blk)); fold <- setNames(rep_len(seq_len(CFG$sdm_folds), length(ub)), ub)[blk]
+  message(sprintf("SDM data: %d samples (%d alpine, %d lowland; at most %d per cluster), %d spatial blocks in %d folds; learners: %s", length(s_ix), sum(s_ix %in% alp_ix), sum(!s_ix %in% alp_ix), CFG$sdm_max_per_cluster,
+                  length(ub), CFG$sdm_folds, paste(CFG$sdm_learners, collapse = ", ")))
+  # presence of every specialist in the SDM samples (raw counts > 0)
+  Pres <- Xcnt[match(spec$otu, rownames(Xcnt)), col_of[s_ix], drop = FALSE] > 0
+  npres <- Matrix::rowSums(Pres); ncl <- vapply(seq_len(nrow(Pres)), function(i) length(unique(cl_all[s_ix][as.logical(Pres[i, ])])), 1L)
+  sdm_otus <- which(npres >= CFG$sdm_min_presences & ncl >= CFG$sdm_min_clusters & npres <= length(s_ix) - CFG$sdm_min_presences)
+  if (length(sdm_otus) > CFG$sdm_max_otus) sdm_otus <- sdm_otus[order(-npres[sdm_otus])][seq_len(CFG$sdm_max_otus)]
+  message(sprintf("SDMs: %d of %d specialists have at least %d presences in at least %d clusters", length(sdm_otus), nrow(spec), CFG$sdm_min_presences, CFG$sdm_min_clusters))
+  sdm_on <- length(sdm_otus) >= 1
+}
+
+# the learners: fit(Dtr, y, w) -> a predictor function(Dnew) -> P(presence)
+gam_form <- NULL
+learner <- function(name) switch(name,
+  glm = function(Dt, y, w) { m <- suppressWarnings(glm(y ~ ., data = cbind(Dt, y = y), family = binomial, weights = w)); function(Dn) suppressWarnings(as.numeric(predict(m, Dn, type = "response"))) },
+  lasso = function(Dt, y, w) { Mt <- model.matrix(~ ., Dt)[, -1, drop = FALSE]; m <- glmnet::cv.glmnet(Mt, y, family = "binomial", weights = w, alpha = 1, nfolds = 5)
+    function(Dn) as.numeric(predict(m, model.matrix(~ ., Dn)[, -1, drop = FALSE], s = "lambda.1se", type = "response")) },
+  gam = function(Dt, y, w) { vs <- intersect(sdm_vars, names(Dt)); f <- as.formula(paste("y ~", paste(c(sprintf("s(`%s`, k = 4)", vs), "lr", if (!is.null(Dt$strategy)) "strategy"), collapse = " + ")))
+    m <- mgcv::bam(f, data = cbind(Dt, y = y), family = binomial, weights = w, select = TRUE, method = "fREML", discrete = TRUE); function(Dn) as.numeric(predict(m, Dn, type = "response")) },
+  rf = function(Dt, y, w) { m <- ranger::ranger(x = Dt, y = factor(y, levels = c(0, 1)), probability = TRUE, num.trees = CFG$sdm_trees, min.node.size = 5, case.weights = w, num.threads = CFG$nthreads, seed = 1)
+    function(Dn) as.numeric(predict(m, Dn, num.threads = CFG$nthreads)$predictions[, "1"]) },
+  gbm = function(Dt, y, w) { m <- gbm::gbm(y ~ ., data = cbind(Dt, y = y), weights = w, distribution = "bernoulli", n.trees = CFG$sdm_trees, interaction.depth = 3, shrinkage = 0.02, bag.fraction = 0.7, n.minobsinnode = 5, verbose = FALSE)
+    function(Dn) as.numeric(predict(m, Dn, n.trees = CFG$sdm_trees, type = "response")) },
+  nnet = function(Dt, y, w) { Mt <- model.matrix(~ ., Dt)[, -1, drop = FALSE]; m <- nnet::nnet(Mt, y, weights = w, size = 5, decay = 0.1, maxit = 500, entropy = TRUE, trace = FALSE, MaxNWts = 5000)
+    function(Dn) as.numeric(predict(m, model.matrix(~ ., Dn)[, -1, drop = FALSE])) },
+  stop("unknown learner: ", name))
+fit_safe <- function(name, Dt, y, w) tryCatch(learner(name)(Dt, y, w), error = function(e) NULL)
+# ridge stack on the logit of the learners' predictions, non-negative weights; fold ids for lambda = the spatial folds
+stack_fit <- function(O, y, w, fid) { ok <- colSums(is.finite(O)) == nrow(O); O <- O[, ok, drop = FALSE]; if (!ncol(O)) return(NULL)
+  if (ncol(O) == 1) return(list(cols = colnames(O), a = 0, b = 1))
+  L <- apply(O, 2, lg); m <- tryCatch(glmnet::cv.glmnet(L, y, family = "binomial", weights = w, alpha = 0, lower.limits = 0, foldid = as.integer(factor(fid))), error = function(e) NULL)
+  if (is.null(m)) return(list(cols = colnames(O), a = 0, b = rep(1 / ncol(O), ncol(O))))
+  cf <- as.numeric(coef(m, s = "lambda.min")); list(cols = colnames(O), a = cf[1], b = cf[-1]) }
+stack_pred <- function(S, P) { if (is.null(S)) return(rep(NA_real_, nrow(P))); plogis(S$a + drop(apply(P[, S$cols, drop = FALSE], 2, lg) %*% S$b)) }
+
+sdm_tab <- NULL; imp_tab <- NULL; pd_tab <- NULL; proj_tab <- NULL; soc_tab <- NULL
+if (sdm_on) {
+  t0 <- Sys.time(); alp_s <- which(s_ix %in% alp_ix)
+  pd_rows <- if (length(alp_s) > CFG$sdm_pd_n) sample(alp_s, CFG$sdm_pd_n) else alp_s
+  grid_of <- lapply(sdm_vars, function(v) seq(quantile(D[[v]], 0.02), quantile(D[[v]], 0.98), length.out = CFG$sdm_pd_grid)); names(grid_of) <- sdm_vars
+  # the alpine units for the projections: every alpine sample of the SDM data, present and future predictors (future = the CHELSA climatologies of its coordinates)
+  Dp <- ref_tech(D[alp_s, , drop = FALSE]); unit_p <- paste(cl_all[s_ix[alp_s]], rng_tab[s_ix[alp_s]], sep = " | ")
+  fut_sets <- list(); novel <- list()
+  if (!is.null(fut)) {
+    key <- function(la, lo) sprintf("%.4f|%.4f", la, lo); fk <- key(fut$lat, fut$lon); sk <- key(env$lat[s_ix[alp_s]], env$lon[s_ix[alp_s]])
+    clim_v <- sdm_vars[v_set == "Climate" & sdm_vars %in% names(fut)]
+    for (sc in sort(unique(paste(fut$scenario, fut$period, sep = " ")))) {
+      f <- fut[paste(fut$scenario, fut$period, sep = " ") == sc, , drop = FALSE]; m <- match(sk, fk[paste(fut$scenario, fut$period, sep = " ") == sc])
+      Ef <- as.matrix(env[s_ix[alp_s], sdm_vars, drop = FALSE]); for (j in seq_len(ncol(Ef))) { x <- Ef[, j]; x[is.na(x)] <- mu_v[j]; Ef[, j] <- x }
+      for (v in clim_v) { nv <- f[[v]][m]; Ef[!is.na(nv), v] <- nv[!is.na(nv)] }
+      Zf <- zsc(as.data.frame(Ef)); Df <- Dp; for (v in sdm_vars) Df[[v]] <- Zf[, v]
+      rngv <- apply(as.matrix(D[, clim_v, drop = FALSE]), 2, range); nov <- rowSums(sweep(Zf[, clim_v, drop = FALSE], 2, rngv[1, ], "<") | sweep(Zf[, clim_v, drop = FALSE], 2, rngv[2, ], ">")) > 0
+      nov[is.na(m)] <- TRUE; fut_sets[[sc]] <- Df; novel[[sc]] <- nov
+      message(sprintf("  %s: %d of %d alpine samples matched to the future climate; %.0f%% outside the training range of at least one climate variable", sc, sum(!is.na(m)), length(m), 100 * mean(nov)))
+    }
+  }
+  soc_v <- grep(CFG$sdm_soc, sdm_vars, value = TRUE)[1]
+  Dpd <- ref_tech(D[pd_rows, , drop = FALSE]); npd <- nrow(Dpd)
+  Dpd_all <- lapply(setNames(sdm_vars, sdm_vars), function(v) { Dq <- Dpd[rep(seq_len(npd), CFG$sdm_pd_grid), , drop = FALSE]; Dq[[v]] <- rep(grid_of[[v]], each = npd); Dq })   # one data set per variable: every grid value x the alpine rows
+  sdm_one <- function(k) {
+    i <- sdm_otus[k]; y <- as.numeric(Pres[i, ]); o_id <- spec$otu[i]
+    O <- matrix(NA_real_, length(y), length(CFG$sdm_learners), dimnames = list(NULL, CFG$sdm_learners))
+    for (f in seq_len(CFG$sdm_folds)) { tr <- fold != f; te <- fold == f; if (length(unique(y[tr])) < 2) next
+      for (ln in CFG$sdm_learners) { pf <- fit_safe(ln, D[tr, , drop = FALSE], y[tr], s_w[tr]); if (!is.null(pf)) O[te, ln] <- tryCatch(pf(D[te, , drop = FALSE]), error = function(e) NA_real_) } }
+    S <- stack_fit(O, y, s_w, fold); if (is.null(S)) return(NULL)
+    so <- rep(NA_real_, length(y)); for (f in seq_len(CFG$sdm_folds)) { tr <- fold != f; Sf <- stack_fit(O[tr, , drop = FALSE], y[tr], s_w[tr], fold[tr]); so[fold == f] <- stack_pred(Sf, O[fold == f, , drop = FALSE]) }   # the stack out of fold
+    fits <- lapply(setNames(S$cols, S$cols), function(ln) fit_safe(ln, D, y, s_w)); fits <- fits[!vapply(fits, is.null, TRUE)]; S$cols <- intersect(S$cols, names(fits)); if (!length(S$cols)) return(NULL)
+    if (length(S$b) != length(S$cols)) S <- stack_fit(O[, S$cols, drop = FALSE], y, s_w, fold)
+    pr <- function(Dn) { P <- sapply(S$cols, function(ln) fits[[ln]](Dn)); if (is.null(dim(P))) P <- matrix(P, nrow = 1, dimnames = list(NULL, S$cols)); stack_pred(S, P) }
+    a_full <- auc_of(y, pr(D))
+    out <- list(); out$res <- data.frame(otu = o_id, presences = sum(y), clusters = ncl[i], auc_stack_cv = auc_of(y, so), tss_stack_cv = tss_of(y, so), auc_stack_train = a_full,
+                             t(setNames(apply(O, 2, function(p) auc_of(y, p)), paste0("auc_cv_", colnames(O)))), t(setNames(S$b, paste0("w_", S$cols))[paste0("w_", CFG$sdm_learners)]), check.names = FALSE)
+    # permutation importance (drop of the AUC of the stack on all samples; the mean of sdm_perm repeats)
+    imp <- vapply(sdm_vars, function(v) mean(vapply(seq_len(CFG$sdm_perm), function(r) { Dq <- D; Dq[[v]] <- Dq[[v]][sample.int(nrow(Dq))]; a_full - auc_of(y, pr(Dq)) }, 1)), 1)
+    out$imp <- data.frame(otu = o_id, variable = sdm_vars, set = v_set, importance = imp, share = pmax(imp, 0) / max(sum(pmax(imp, 0)), 1e-9))
+    # partial dependence over the alpine samples (reference depth and strategy)
+    out$pd <- bind_rows(lapply(sdm_vars, function(v) data.frame(otu = o_id, variable = v, z = grid_of[[v]], value = grid_of[[v]] * sd_v[[v]] + mu_v[[v]],
+                                                                 p = as.numeric(tapply(pr(Dpd_all[[v]]), rep(seq_len(CFG$sdm_pd_grid), each = npd), mean)))))
+    # projections over the alpine samples where the OTU occurs today (and all alpine samples)
+    p0 <- pr(Dp); occ <- y[alp_s] == 1
+    if (length(fut_sets)) out$proj <- bind_rows(lapply(names(fut_sets), function(sc) { p1 <- pr(fut_sets[[sc]]); ok <- !novel[[sc]]
+      d <- p1 - p0; data.frame(otu = o_id, scenario = sub(" .*$", "", sc), period = sub("^.* ", "", sc), change_occupied = median(d[ok & occ]), change_all = median(d[ok]), present_occupied = median(p0[ok & occ]),
+                               share_units_decline = mean(tapply(d[ok], unit_p[ok], median) < 0), n_units = length(unique(unit_p[ok])), share_novel = mean(!ok)) }))
+    # soil organic carbon what-if
+    if (!is.na(soc_v)) out$soc <- bind_rows(lapply(CFG$sdm_soc_change, function(fc) { Dq <- Dp; raw_v <- Dq[[soc_v]] * sd_v[[soc_v]] + mu_v[[soc_v]]
+      Dq[[soc_v]] <- (raw_v * (1 + fc) - mu_v[[soc_v]]) / sd_v[[soc_v]]                                  # soil organic carbon changed by fc (a share), everything else as today
+      data.frame(otu = o_id, soc_change = fc, change_occupied = median(pr(Dq)[occ] - p0[occ])) }))
+    out
+  }
+  # the OTUs in parallel (forked workers; the random forest then uses one thread each)
+  nth <- max(1, CFG$nthreads); thr_rf <- CFG$nthreads; CFG$nthreads <- 1
+  message(sprintf("Fitting %d SDMs on %d cores ...", length(sdm_otus), nth))
+  chunks <- split(seq_along(sdm_otus), ceiling(seq_along(sdm_otus) / max(nth * 4, 1))); all_out <- list()
+  for (ch in chunks) {
+    oo <- if (nth > 1 && .Platform$OS.type == "unix") parallel::mclapply(ch, function(k) tryCatch(sdm_one(k), error = function(e) NULL), mc.cores = nth, mc.set.seed = TRUE) else lapply(ch, function(k) tryCatch(sdm_one(k), error = function(e) NULL))
+    all_out <- c(all_out, oo); done <- length(all_out); ok_ <- Filter(Negate(is.null), all_out)
+    message(sprintf("  %d of %d SDMs (%.1f min); stacked AUC (spatial CV) so far: median %.2f", done, length(sdm_otus), as.numeric(difftime(Sys.time(), t0, units = "mins")), median(vapply(ok_, function(o) o$res$auc_stack_cv, 1), na.rm = TRUE)))
+  }
+  CFG$nthreads <- thr_rf; all_out <- Filter(Negate(is.null), all_out)
+  sdm_tab <- bind_rows(lapply(all_out, `[[`, "res")); imp_tab <- bind_rows(lapply(all_out, `[[`, "imp")); pd_tab <- bind_rows(lapply(all_out, `[[`, "pd")); proj_tab <- bind_rows(lapply(all_out, `[[`, "proj")); soc_tab <- bind_rows(lapply(all_out, `[[`, "soc"))
+  if (nrow(sdm_tab)) {
+    sdm_tab <- cbind(sdm_tab, spec[match(sdm_tab$otu, spec$otu), c("phylum", "class", "order", "family")])
+    write.csv(sdm_tab, out_t("sdm_performance.csv"), row.names = FALSE); write.csv(imp_tab, out_t("sdm_importance.csv"), row.names = FALSE); write.csv(pd_tab, out_t("sdm_response_curves.csv"), row.names = FALSE)
+    if (nrow(proj_tab)) write.csv(proj_tab, out_t("sdm_projections.csv"), row.names = FALSE); if (!is.null(soc_tab) && nrow(soc_tab)) write.csv(soc_tab, out_t("sdm_soc_whatif.csv"), row.names = FALSE)
+    good_otu <- sdm_tab$otu[is.finite(sdm_tab$auc_stack_cv) & sdm_tab$auc_stack_cv >= CFG$sdm_min_auc]
+    message(sprintf("SDMs: %d models; stacked AUC (spatial CV) median %.2f (learners: %s); %d with AUC >= %.2f are interpreted (importance, curves, projections)", nrow(sdm_tab), median(sdm_tab$auc_stack_cv, na.rm = TRUE),
+                    paste(sprintf("%s %.2f", CFG$sdm_learners, vapply(paste0("auc_cv_", CFG$sdm_learners), function(cc) if (cc %in% names(sdm_tab)) median(sdm_tab[[cc]], na.rm = TRUE) else NA_real_, 1)), collapse = ", "), length(good_otu), CFG$sdm_min_auc))
+    if (!length(good_otu)) { message("  no model reaches the AUC threshold: panels C-E use all models (flagged in the caption)"); good_otu <- sdm_tab$otu; sdm_weak <- TRUE } else sdm_weak <- FALSE
+  } else sdm_on <- FALSE
+}
+
+# ---- panels C-E
+sc_txt <- function(x) { x <- sub("ssp126", "SSP1-2.6", x); x <- sub("ssp370", "SSP3-7.0", x); sub("ssp585", "SSP5-8.5", x) }
+var_lab <- function(v) { lab <- c(bio01 = "Mean annual temperature", bio02 = "Mean diurnal range", bio03 = "Isothermality", bio04 = "Temperature seasonality", bio05 = "Max. temp. warmest month", bio06 = "Min. temp. coldest month",
+  bio07 = "Annual temperature range", bio08 = "Temp. wettest quarter", bio09 = "Temp. driest quarter", bio10 = "Temp. warmest quarter", bio11 = "Temp. coldest quarter", bio12 = "Annual precipitation", bio13 = "Precip. wettest month",
+  bio14 = "Precip. driest month", bio15 = "Precipitation seasonality", bio16 = "Precip. wettest quarter", bio17 = "Precip. driest quarter", bio18 = "Precip. warmest quarter", bio19 = "Precip. coldest quarter",
+  scd = "Snow cover days", fgd = "Growing season length", fcf = "Frost change frequency", phh2o_30cm_avg = "Soil pH", soc_30cm_avg = "Soil organic carbon", nitrogen_30cm_avg = "Soil nitrogen", cec_30cm_avg = "Cation exchange capacity",
+  clay_30cm_avg = "Clay", sand_30cm_avg = "Sand", silt_30cm_avg = "Silt", bdod_30cm_avg = "Bulk density", elevation_m = "Elevation", slope_deg = "Slope", tpi_m = "Topographic position", roughness_m = "Roughness",
+  aspect_northness = "Northness", aspect_eastness = "Eastness"); ifelse(v %in% names(lab), paste0(lab[v], " (", sub("_30cm_avg$", "", v), ")"), v) }
+pC <- pD <- pE <- NULL
+if (sdm_on) {
+  ig <- imp_tab[imp_tab$otu %in% good_otu, ]; ig$phylum <- spec$phylum[match(ig$otu, spec$otu)]; ig$phylum[!nzchar(ig$phylum) | is.na(ig$phylum)] <- "(no phylum)"
+  top_v <- ig %>% group_by(variable) %>% summarise(m = mean(share), .groups = "drop") %>% arrange(desc(m)) %>% head(CFG$sdm_top_vars)
+  ph_top <- head(names(sort(table(ig$phylum[!duplicated(ig$otu)]), decreasing = TRUE)), CFG$sdm_heat_phyla); ig$ph <- ifelse(ig$phylum %in% ph_top, ig$phylum, "Other phyla")
+  hm <- bind_rows(ig %>% filter(variable %in% top_v$variable) %>% group_by(variable, ph) %>% summarise(share = mean(share), n = n_distinct(otu), .groups = "drop"),
+                  ig %>% filter(variable %in% top_v$variable) %>% group_by(variable) %>% summarise(share = mean(share), n = n_distinct(otu), .groups = "drop") %>% mutate(ph = "All specialists"))
+  hm$variable <- factor(hm$variable, levels = rev(top_v$variable)); hm$ph <- factor(hm$ph, levels = c("All specialists", ph_top, if (any(ig$ph == "Other phyla")) "Other phyla"))
+  n_ph <- ig %>% distinct(otu, ph) %>% count(ph); hm_lab <- setNames(sprintf("%s (%d)", n_ph$ph, n_ph$n), n_ph$ph); hm_lab["All specialists"] <- sprintf("All specialists (%d)", length(good_otu))
+  pC <- ggplot(hm, aes(ph, variable, fill = 100 * share)) + geom_tile(colour = "white", linewidth = 0.4) + geom_text(aes(label = sprintf("%.0f", 100 * share)), size = 2.3, colour = ifelse(hm$share > 0.6 * max(hm$share), "white", "grey15")) +
+    scale_fill_gradient(low = "#FBF3EC", high = "#8C2D04", name = "Importance\n(% of the\nmodel's total)") + scale_y_discrete(labels = function(v) var_lab(v)) + scale_x_discrete(labels = function(x) hm_lab[x]) +
+    labs(x = NULL, y = NULL, title = "Critical variables") + theme_s + theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 7), axis.text.y = element_text(size = 7), panel.grid = element_blank(), legend.position = "bottom", legend.key.width = unit(0.3, "in"), legend.key.height = unit(0.12, "in"), legend.title = element_text(size = 7), legend.text = element_text(size = 6.5))
+  # D: the response curves of the top variables (the stack, relative to each OTU's maximum), with today's alpine conditions and their future position underneath
+  vD <- head(as.character(top_v$variable), CFG$sdm_curve_vars); pdg <- pd_tab[pd_tab$otu %in% good_otu & pd_tab$variable %in% vD, ]
+  pdg <- pdg %>% group_by(otu, variable) %>% mutate(rel = p / max(p)) %>% ungroup(); pdm <- pdg %>% group_by(variable, value) %>% summarise(rel = median(rel), .groups = "drop")
+  raw_alp <- as.matrix(env[s_ix[alp_s], vD, drop = FALSE])
+  sh <- bind_rows(lapply(vD, function(v) data.frame(variable = v, what = "Today", x = raw_alp[, v])))
+  if (length(fut_sets)) { pick <- intersect(CFG$sdm_show_scen, names(fut_sets))
+    vDc <- vD[vD %in% clim_v]                                                                          # only climate moves in the projections
+    if (length(vDc)) sh <- bind_rows(sh, bind_rows(lapply(pick, function(sc) bind_rows(lapply(vDc, function(v) data.frame(variable = v, what = sc_txt(sc), x = fut_sets[[sc]][[v]] * sd_v[[v]] + mu_v[[v]])))))) }
+  sh <- sh %>% filter(is.finite(x)) %>% group_by(variable, what) %>% summarise(lo = quantile(x, 0.25), med = median(x), hi = quantile(x, 0.75), .groups = "drop")
+  wl <- c("Today", sc_txt(intersect(CFG$sdm_show_scen, names(fut_sets)))); sh$what <- factor(sh$what, levels = wl); sh$y <- -0.1 - 0.09 * (as.integer(sh$what) - 1)
+  wcol <- setNames(c("grey15", "#3B7DBF", "#C0392B", "#E08E2B")[seq_along(wl)], wl)
+  lab_D <- setNames(var_lab(vD), vD); sh <- sh[!is.na(sh$what), ]; pdg$variable <- factor(pdg$variable, levels = vD); pdm$variable <- factor(pdm$variable, levels = vD); sh$variable <- factor(sh$variable, levels = vD)
+  pD <- ggplot() + geom_line(data = pdg, aes(value, rel, group = otu), colour = "grey70", linewidth = 0.25, alpha = 0.6) + geom_line(data = pdm, aes(value, rel), colour = "black", linewidth = 1) +
+    geom_segment(data = sh, aes(x = lo, xend = hi, y = y, yend = y, colour = what), linewidth = 2.2, lineend = "round") + geom_point(data = sh, aes(med, y, colour = what), size = 1.6, shape = 21, fill = "white", stroke = 0.8) +
+    facet_wrap(~ variable, scales = "free_x", labeller = labeller(variable = lab_D), ncol = 2) + scale_colour_manual(values = wcol, name = "Alpine sites (interquartile range, median)") +
+    scale_y_continuous(breaks = c(0, 0.5, 1), limits = c(min(sh$y) - 0.06, 1.02)) + labs(x = NULL, y = "Suitability (relative to its maximum)", title = "Response curves of the top variables") +
+    theme_s + theme(legend.position = "bottom", legend.text = element_text(size = 7), legend.title = element_text(size = 7.5), strip.text = element_text(size = 7.5)) + guides(colour = guide_legend(nrow = 1))
+  # E: projected change in suitability where the OTUs occur today
+  if (!is.null(proj_tab) && nrow(proj_tab)) {
+    pe <- proj_tab[proj_tab$otu %in% good_otu, ]; pe$phylum <- spec$phylum[match(pe$otu, spec$otu)]; pe$ph <- ifelse(pe$phylum %in% ph_top, pe$phylum, "Other phyla")
+    sc_lab <- c(ssp126 = "SSP1-2.6", ssp245 = "SSP2-4.5", ssp370 = "SSP3-7.0", ssp585 = "SSP5-8.5"); pe$scen <- factor(ifelse(pe$scenario %in% names(sc_lab), sc_lab[pe$scenario], pe$scenario), levels = intersect(sc_lab, unique(ifelse(pe$scenario %in% names(sc_lab), sc_lab[pe$scenario], pe$scenario))))
+    dec <- pe %>% group_by(period, scen) %>% summarise(lab = sprintf("%.0f%%", 100 * mean(change_occupied < 0, na.rm = TRUE)), y = max(100 * change_occupied, na.rm = TRUE), .groups = "drop")
+    pE <- ggplot(pe, aes(scen, 100 * change_occupied)) + geom_hline(yintercept = 0, colour = "grey50", linewidth = 0.3) + geom_boxplot(outlier.shape = NA, width = 0.55, fill = "grey95", linewidth = 0.35) +
+      geom_jitter(aes(colour = ph), width = 0.15, height = 0, size = 0.9, alpha = 0.8) + geom_text(data = dec, aes(scen, y, label = lab), vjust = -0.6, size = 2.5, colour = "grey25") +
+      facet_wrap(~ period, nrow = 1) + scale_colour_manual(values = c(pal, `Other phyla` = "grey55"), guide = "none") + scale_y_continuous(expand = expansion(mult = c(0.05, 0.15))) +
+      labs(x = NULL, y = "Change in suitability where the OTU\noccurs today (percentage points)", title = "Projected change (% of OTUs declining)") + theme_s + theme(axis.text.x = element_text(angle = 30, hjust = 1, size = 7.5), strip.text = element_text(size = 7.5))
+  }
+}
+
+## ---- 7. Figures ----------------------------------------------------------------------------------------------------------------------------------------------
+# Supplementary: season and soil depth (the former panel C)
+cap_s <- paste("Supplementary Figure. Partial effect of the day of the year (cyclic; southern hemisphere shifted by half a year) and of the soil depth on the CLR abundance of the alpine specialists of each phylum (parts of the composition: specialists of the phyla shown, other specialists, all other reads; colours as in Figure 6A) and of all specialists together (2-part log ratio; another scale), GAMs on alpine samples with sequencing strategy, log10 depth, unmapped share, coordinates and a random cluster effect (at most", CFG$max_per_cluster, "samples per cluster).")
+cls <- strwrap(cap_s, 200); png(file.path(out_folder, "figS_specialists_season_depth.png"), width = 14, height = 6 + 0.17 * length(cls), units = "in", res = 300)
+grid.newpage(); pushViewport(viewport(layout = grid.layout(3, 2, heights = unit.c(unit(1, "null"), unit(0.42, "in"), unit(0.17 * length(cls) + 0.2, "in")))))
+print(pSeas, vp = viewport(layout.pos.row = 1, layout.pos.col = 1)); print(pDep, vp = viewport(layout.pos.row = 1, layout.pos.col = 2))
+if (!is.null(leg_grob)) { pushViewport(viewport(layout.pos.row = 2, layout.pos.col = 1:2)); grid.draw(leg_grob); popViewport() }
+pushViewport(viewport(layout.pos.row = 3, layout.pos.col = 1:2)); grid.text(paste(cls, collapse = "\n"), x = 0.01, just = "left", gp = gpar(fontsize = 9)); popViewport(2); dev.off()
+
+# Figure 6
+sc_txt <- function(x) { x <- sub("ssp126", "SSP1-2.6", x); x <- sub("ssp370", "SSP3-7.0", x); sub("ssp585", "SSP5-8.5", x) }
+sdm_cap <- if (sdm_on) sprintf(paste0("C-E: species distribution models of the %d specialists with at least %d presences in %d clusters (presence / absence in %d alpine and lowland samples, at most %d per cluster, each cluster weighted equally; predictors: %d climate (CHELSA annual variables), soil and terrain variables after a correlation filter, |r| <= %.1f; log10 sequencing depth and the sequencing strategy as detection covariates, predictions at the median alpine depth and the amplicon strategy). ",
+  "Learners: %s, stacked by a ridge regression with non-negative weights on the logit of their out-of-fold predictions; %d-fold spatial-block cross-validation (blocks: mountain ranges for alpine samples, 5-degree cells for lowland samples). Stacked AUC out of fold: median %.2f; %d models with AUC >= %.2f are shown%s. ",
+  "C: permutation importance (drop of the AUC when a variable is shuffled, as %% of the model's total), mean over the specialists of each phylum (number of OTUs in brackets). ",
+  "D: response curves (partial dependence of the stack over the alpine samples, relative to each OTU's maximum; grey: OTUs, black: median) of the %d most important variables; bars underneath: interquartile range and median of the alpine sites today%s. ",
+  "E: %s"),
+  nrow(sdm_tab), CFG$sdm_min_presences, CFG$sdm_min_clusters, length(s_ix), CFG$sdm_max_per_cluster, sum(v_set == "Climate"), CFG$sdm_max_cor, paste(CFG$sdm_learners, collapse = ", "), CFG$sdm_folds,
+  median(sdm_tab$auc_stack_cv, na.rm = TRUE), length(good_otu), CFG$sdm_min_auc, if (sdm_weak) " (none reached the threshold: all models are shown)" else "", length(vD),
+  if (length(fut_sets)) paste0(" and under ", paste(sc_txt(intersect(CFG$sdm_show_scen, names(fut_sets))), collapse = " and "), " (soil and terrain unchanged)") else "",
+  if (!is.null(pE)) "projected change in suitability (stack) between today and the CHELSA v2.1 climatologies (median of 5 GCMs: GFDL-ESM4, IPSL-CM6A-LR, MPI-ESM1-2-HR, MRI-ESM2-0, UKESM1-0-LL) of 2041-2070 and 2071-2100, soil and terrain held at today's values, median over the alpine samples where each OTU occurs today; one dot per OTU (colours: phyla as in A); alpine sites whose future climate lies outside the range of the training data are left out (tables/sdm_projections.csv). A soil organic carbon what-if (-20% / +20%) is in tables/sdm_soc_whatif.csv." else "no future climate file: no projections.") else ""
 cap <- sprintf(paste0("Figure 6. Alpine specialist OTUs (%d of %d tested OTUs). Specialist: the niche breadth in the pooled alpine + lowland environment (abundance-weighted variance of z-scored climate, soil and terrain principal components of the units) is narrower than a permutation null that permutes the environment within the alpine and within the lowland units (and within sequencing strategies: an OTU is narrow only if narrower than random units of its own group; z <= -%.2f and at least %.0f%% below the null mean) and at least %.0f%% of the abundance is in alpine units, above chance (random draws of one sample per unit, a cluster split by mountain range or 5-degree cell, %d draws, calls in at least %.0f%% of them). ",
                       "A: taxonomic tree of the %d families with the most alpine specialist OTUs (bars: number of specialist OTUs, in brackets their share of the OTUs of the family; * enriched, Fisher test, FDR < 0.05; colours: phyla). ",
-                      "B: one dot per mountain range (colour: the estimated number of alpine specialist OTUs per sample at the same sequencing depth, share of unmapped reads and sequencing strategy (amplicon); size: number of clusters; grey open circle: a range with too few clusters, i.e. independent studies, for an estimate) and the number of continents where the OTUs occur (alpine specialists vs the other alpine OTUs). ",
-                      "C: partial effect of the day of the year (cyclic) and of the soil depth on the CLR abundance of the specialists of each phylum (parts of the composition: specialists of the phyla shown, other specialists, all other reads; the same colours as the tree of A, one legend for both panels) and of all specialists together (2-part log ratio; another scale), GAMs on alpine samples with sequencing strategy, log10 depth, unmapped share, coordinates and a random cluster effect. B, right: the estimated number of alpine specialist OTUs per sample for every mountain range with at least a few clusters (number of clusters and the mean share of the reads from specialists over all samples in brackets; filled: expected number at the median alpine sequencing depth and share of unmapped reads, for the most frequent sequencing strategy, from a negative binomial GAM with a random cluster effect, 95%% interval; open: raw mean; green: lowland reference, non-alpine samples more than 20 km from an alpine area; the perialpine reference, within 20 km, is in the tables)."),
+                      "B: one dot per mountain range (colour: the estimated number of alpine specialist OTUs per sample at the same sequencing depth, share of unmapped reads and sequencing strategy (amplicon); size: number of clusters; grey open circle: a range with too few clusters, i.e. independent studies, for an estimate) and the number of continents where the OTUs occur (alpine specialists vs the other alpine OTUs). B, right: the estimated number of alpine specialist OTUs per sample for every mountain range with at least a few clusters (number of clusters and the mean share of the reads from specialists over all samples in brackets; filled: expected number at the median alpine sequencing depth and share of unmapped reads, for the most frequent sequencing strategy, from a negative binomial GAM with a random cluster effect, 95%% interval; open: raw mean; green: lowland reference, non-alpine samples more than 20 km from an alpine area; the perialpine reference, within 20 km, is in the tables). Season and soil depth: Supplementary Figure. "),
                nrow(spec), nrow(otu), CFG$z_cut, 100 * CFG$min_effect, 100 * CFG$alpine_share_min, CFG$n_draws, 100 * CFG$min_draw_frac, nrow(fs))
-cl_ <- strwrap(cap, 250); H <- max(10, 0.15 * tp$n + 3.2)
-# the right block: 12 equal columns; top row: the map (6), the continents (2) and the mountain ranges (4); middle row: season (6) and soil depth (6); bottom row: their shared legend
-NEST <- function() grid.layout(3, 12, widths = unit(rep(1, 12), "null"), heights = unit.c(unit(1.12, "null"), unit(1, "null"), unit(0.42, "in")))
+cap <- paste0(cap, gsub("%", "%%", sdm_cap, fixed = TRUE)); cap <- gsub("%%", "%", cap, fixed = TRUE)
+cl_ <- strwrap(cap, 250); H <- max(11, 0.15 * tp$n + 3.2)
+# the right block: 12 equal columns; top row: the map (6), the continents (2) and the mountain ranges (4); bottom row: importance (4), response curves (5), projections (3)
+NEST <- function() grid.layout(2, 12, widths = unit(rep(1, 12), "null"), heights = unit(c(1, 1.25), "null"))
 png(file.path(out_folder, "fig6_alpine_specialist_otus.png"), width = 22, height = H + 0.17 * length(cl_), units = "in", res = 300)
 grid.newpage(); pushViewport(viewport(layout = grid.layout(2, 3, widths = unit(c(5.0, 2.4, 11.5), "null"), heights = unit.c(unit(1, "null"), unit(0.17 * length(cl_) + 0.2, "in")))))
 gs <- tryCatch({ g <- lapply(list(tp$tree, tp$bars), ggplotGrob); mh <- do.call(grid::unit.pmax, lapply(g, function(z) z$heights)); lapply(g, function(z) { z$heights <- mh; z }) }, error = function(e) NULL)
 for (i in 1:2) { if (!is.null(gs)) { pushViewport(viewport(layout.pos.row = 1, layout.pos.col = i)); grid.draw(gs[[i]]); popViewport() } else print(list(tp$tree, tp$bars)[[i]], vp = viewport(layout.pos.row = 1, layout.pos.col = i)) }
 pushViewport(viewport(layout.pos.row = 1, layout.pos.col = 3)); pushViewport(viewport(layout = NEST()))
-print(pMap, vp = viewport(layout.pos.row = 1, layout.pos.col = 1:6)); print(pCont, vp = viewport(layout.pos.row = 1, layout.pos.col = 7:8)); print(pRng, vp = viewport(layout.pos.row = 1, layout.pos.col = 9:12)); print(pSeas, vp = viewport(layout.pos.row = 2, layout.pos.col = 1:6)); print(pDep, vp = viewport(layout.pos.row = 2, layout.pos.col = 7:12)); if (!is.null(leg_grob)) { pushViewport(viewport(layout.pos.row = 3, layout.pos.col = 1:12)); grid.draw(leg_grob); popViewport() }
+print(pMap, vp = viewport(layout.pos.row = 1, layout.pos.col = 1:6)); print(pCont, vp = viewport(layout.pos.row = 1, layout.pos.col = 7:8)); print(pRng, vp = viewport(layout.pos.row = 1, layout.pos.col = 9:12))
+blank <- function(txt) ggplot() + annotate("text", x = 0, y = 0, label = txt, size = 3.2, colour = "grey30") + theme_void()
+print(if (!is.null(pC)) pC else blank("No species distribution model (too few presences)"), vp = viewport(layout.pos.row = 2, layout.pos.col = 1:4))
+print(if (!is.null(pD)) pD else blank(""), vp = viewport(layout.pos.row = 2, layout.pos.col = 5:9)); print(if (!is.null(pE)) pE else blank(if (sdm_on) "No future climate file: no projections" else ""), vp = viewport(layout.pos.row = 2, layout.pos.col = 10:12))
 popViewport(2)
 tag <- function(txt, vp) grid.text(txt, x = unit(0.05, "in"), y = unit(1, "npc") - unit(0.12, "in"), just = c("left", "top"), gp = gpar(fontsize = 17, fontface = "bold"), vp = vp)
 tag("A", viewport(layout.pos.row = 1, layout.pos.col = 1)); pushViewport(viewport(layout.pos.row = 1, layout.pos.col = 3)); pushViewport(viewport(layout = NEST()))
-tag("B", viewport(layout.pos.row = 1, layout.pos.col = 1)); tag("C", viewport(layout.pos.row = 2, layout.pos.col = 1)); popViewport(2)
+tag("B", viewport(layout.pos.row = 1, layout.pos.col = 1)); tag("C", viewport(layout.pos.row = 2, layout.pos.col = 1)); tag("D", viewport(layout.pos.row = 2, layout.pos.col = 5)); tag("E", viewport(layout.pos.row = 2, layout.pos.col = 10)); popViewport(2)
 pushViewport(viewport(layout.pos.row = 2, layout.pos.col = 1:3)); grid.text(paste(cl_, collapse = "\n"), x = 0.01, just = "left", gp = gpar(fontsize = 9)); popViewport(2); dev.off()
 message("Done. Outputs in ", out_folder)
 writeLines(capture.output(sessionInfo()), file.path(out_folder, "sessionInfo.txt"))
