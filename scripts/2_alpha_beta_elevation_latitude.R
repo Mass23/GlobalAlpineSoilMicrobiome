@@ -477,7 +477,11 @@ spec_formula <- function(resp, sp) if (resp == "unmapped") specs_unm[[sp]] else 
 fits_file <- out_a("fits.rds")
 same_model <- function(m, resp, sp) {
   strip <- function(f) gsub("\\s+", "", paste(deparse(f), collapse = ""))
-  !is.null(m) && length(m$y) == nrow(d) && identical(strip(formula(m)), strip(as.formula(paste(resp, "~", spec_formula(resp, sp)))))
+  !is.null(m) && length(m$y) == nrow(d) && identical(strip(formula(m)), strip(as.formula(paste(resp, "~", spec_formula(resp, sp))))) && same_groups(m)
+}
+same_groups <- function(m) {                                       # the same groups with the same numbers of samples (a model saved with two groups is not reused for three)
+  g <- tryCatch(m$model$Alpine, error = function(e) NULL); !is.null(g) && identical(as.integer(table(factor(as.character(g), levels = levels(d$Alpine)))), as.integer(table(d$Alpine))) &&
+    identical(sort(unique(as.character(g))), sort(levels(droplevels(d$Alpine))))
 }
 old_fits <- if (REUSE_FITS && file.exists(fits_file)) readRDS(fits_file) else list()
 fits <- list()
@@ -721,7 +725,7 @@ m_sp_formula <- as.formula(sprintf(paste("unmapped ~ Alpine + %s + s(lat, lon, b
 strip_f <- function(f) gsub("\\s+", "", paste(deparse(f), collapse = ""))
 m_sp_file <- out_a("figS3_model.rds")
 m_sp <- if (REUSE_FITS && file.exists(m_sp_file)) readRDS(m_sp_file) else NULL
-if (is.null(m_sp) || length(m_sp$y) != nrow(d) || !identical(strip_f(formula(m_sp)), strip_f(m_sp_formula))) {
+if (is.null(m_sp) || length(m_sp$y) != nrow(d) || !identical(strip_f(formula(m_sp)), strip_f(m_sp_formula)) || !same_groups(m_sp)) {
   m_sp <- bam(m_sp_formula, data = d, family = betar(link = "logit"), method = "fREML", discrete = TRUE,
               select = CFG$select, nthreads = CFG$nthreads)
   saveRDS(m_sp, m_sp_file)
