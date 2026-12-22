@@ -211,9 +211,28 @@ rule filter_biom_90:
         FILTERED_BIOM_90
     conda:
         "envs/biom_filter/environment.yml"
+    log:
+        FILTERED_BIOM_90 + ".log"
     shell:
         """
-        biom subset-table -i {input.biom} -a sample -s {input.samples} -o {output}
+        # the 90% table does not hold every sample of the 97% table (biom subset-table stops on any absent id):
+        # keep the accessions it has, and log how many are absent
+        python - {input.biom} {input.samples} {output}.ids > {log} 2>&1 <<'EOF_PY'
+import sys, h5py
+biom_fp, acc_fp, out_fp = sys.argv[1:4]
+with h5py.File(biom_fp, "r") as f:
+    have = set(x.decode() if isinstance(x, bytes) else str(x) for x in f["sample/ids"][:])
+want = [l.strip() for l in open(acc_fp) if l.strip()]
+keep = [i for i in want if i in have]
+print(f"90% OTU table: {{len(have)}} samples; {{len(keep)}} of the {{len(want)}} accessions kept, {{len(want) - len(keep)}} absent from the table")
+print("absent (first 20):", ", ".join([i for i in want if i not in have][:20]))
+if not keep:
+    sys.exit("none of the accessions is in the 90% OTU table: check the sample ids of both tables")
+open(out_fp, "w").writelines(i + chr(10) for i in keep)
+EOF_PY
+        cat {log}
+        biom subset-table -i {input.biom} -a sample -s {output}.ids -o {output}
+        rm -f {output}.ids
         """
 
 # points.csv: one row per sample x location x depth x date (site, lat, lon, sample_date, depth_cm)
@@ -241,7 +260,8 @@ rule prepare_points:
 # many lowland samples as there are alpine samples (seed-controlled, reproducible). Columns rep_01 ... rep_<n_rep> (yes / no);
 # all alpine samples are "yes" in every replicate; subset_any = alpine or in at least one replicate (what the soil download
 # fetches: the UNION of the replicates; see lowland_sets_summary.csv for its size). Optional keys in smk_config.yaml (defaults shown):
-#   lowland_sets_seed: 23        lowland_sets_ratio: 1.0 (lowland samples per alpine sample)
+#   lowland_sets_seed: 23        lowland_sets_ratio: 1.0 (lowland samples per alpine sample)   lowland_sets_peri_ratio: 1.0 (perialpine samples per alpine sample)
+# Perialpine samples (non-alpine, within 20 km of an alpine polygon) are drawn the same way, separately; the lowland draws no longer include them.
 #   lowland_sets_cell_deg: 5     lowland_sets_n_rep: 20       lowland_sets_thin_m: 100
 rule define_lowland_sets:
     input:
@@ -254,13 +274,14 @@ rule define_lowland_sets:
     params:
         seed=config.get("lowland_sets_seed", 23),
         ratio=config.get("lowland_sets_ratio", 1.0),
+        peri_ratio=config.get("lowland_sets_peri_ratio", 1.0),
         cell=config.get("lowland_sets_cell_deg", 5),
         n_rep=config.get("lowland_sets_n_rep", 20),
         thin=config.get("lowland_sets_thin_m", 100)
     shell:
         """
         python3 scripts/define_lowland_sets.py {input.table} {input.other} {output} \
-            --seed {params.seed} --ratio {params.ratio} --cell-deg {params.cell} --n-rep {params.n_rep} --thin-m {params.thin}
+            --seed {params.seed} --ratio {params.ratio} --peri-ratio {params.peri_ratio} --cell-deg {params.cell} --n-rep {params.n_rep} --thin-m {params.thin}
         """
 
 rule download_chelsa:

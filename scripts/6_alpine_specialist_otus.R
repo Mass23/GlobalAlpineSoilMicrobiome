@@ -33,6 +33,11 @@
 # SEQUENCING STRATEGY (v2026-12-03; AMPLICON / WGS, column `strategy` of the sample table): the permutations of the niche null model (environment and alpine
 #   labels) are made WITHIN strategies, so an OTU seen mostly in WGS samples is compared with the environments of WGS samples; the strategy is a fixed effect of the
 #   negative binomial GAM of panel B (estimates for the most frequent strategy) and of the CLR GAMs of panel C.
+# NICHE NULL (v2026-12-21): the environment is permuted WITHIN the alpine units and within the lowland units (and within sequencing strategies), so the breadth of an OTU
+#   is compared with the environments of its own group: an OTU that lives only in alpine units is "narrow" only if it is narrower than random alpine units, not merely because
+#   alpine environments are a narrow part of the pooled alpine + lowland space. The alpine share is still tested against permuted group labels (within strategies).
+# PERIALPINE (v2026-12-21): the specialists are defined on alpine vs lowland units; perialpine samples (non-alpine, within 20 km of an alpine polygon; from the replicates)
+#   are a reference in panel B (estimated specialist OTUs per sample, next to the lowland reference).
 # NOT YET TESTED ON REAL DATA. Caveats: compositional data; niche breadth relative to the sampled environment; an OTU that is found in few clusters (one study) can look specialised: see the continents
 # and the number of clusters; the CLR of the phylum parts depends on the parts chosen.
 # =============================================================================
@@ -236,13 +241,27 @@ region_of <- if (!is.null(gmba_polys)) function(lon, lat) {                     
 # WGS (16S reads of shotgun metagenomes); samples without a run are UNKNOWN. The most frequent level is the reference: curves are drawn for it, and
 # alpine is compared with lowland at the same strategy. A model whose data hold a single level leaves the term out. For pairs of samples, the
 # pair of strategies (e.g. "AMPLICON x WGS") is the fixed effect.
-strategy_of <- function(tab) {
+# The run table holds the SRA library strategies (AMPLICON, WGS, RNA-SEQ, WGA, CLONE, EST, ...). They are grouped (STRATEGY_GROUPS; the column of the
+# table keeps the raw value): AMPLICON; WGS = shotgun DNA (WGS, WGA, WCS); RNA-SEQ = metatranscriptomes; everything else and UNKNOWN = OTHER. A group with
+# fewer than STRATEGY_MIN_N samples (of the table given) joins OTHER.
+STRATEGY_GROUPS <- c(AMPLICON = "AMPLICON", WGS = "WGS", WGA = "WGS", WCS = "WGS", "RNA-SEQ" = "RNA-SEQ")
+STRATEGY_MIN_N <- 30
+strategy_of <- function(tab, quiet = FALSE) {
   if (!"strategy" %in% names(tab)) {
     message("WARNING: the sample table has no column 'strategy' (written by microbeatlas_filter_data.R): the models are NOT adjusted for the sequencing strategy")
     return(factor(rep("UNKNOWN", nrow(tab))))
   }
-  s <- toupper(trimws(as.character(tab$strategy))); s[is.na(s) | !nzchar(s) | s == "NA"] <- "UNKNOWN"
-  factor(s, levels = names(sort(table(s), decreasing = TRUE)))
+  raw <- toupper(trimws(as.character(tab$strategy))); raw[is.na(raw) | !nzchar(raw) | raw == "NA"] <- "UNKNOWN"
+  s <- unname(STRATEGY_GROUPS[raw]); s[is.na(s)] <- "OTHER"
+  small <- setdiff(names(which(table(s) < STRATEGY_MIN_N)), "OTHER"); s[s %in% small] <- "OTHER"
+  if (!quiet && length(unique(raw)) > 1) {
+    tb <- table(raw, s); grp <- sort(unique(s))
+    message("Sequencing strategy groups (raw SRA strategy -> group, samples): ", paste(vapply(grp, function(g) sprintf("%s = %s", g, paste(sprintf("%s %d", rownames(tb)[tb[, g] > 0], tb[tb[, g] > 0, g]), collapse = ", ")), ""), collapse = " | "))
+    if (length(small)) message("  groups with fewer than ", STRATEGY_MIN_N, " samples moved to OTHER: ", paste(small, collapse = ", "))
+  }
+  s <- factor(s, levels = names(sort(table(s), decreasing = TRUE)))
+  if ("AMPLICON" %in% levels(s)) s <- relevel(s, "AMPLICON")                                    # amplicon is the reference (the most frequent in MicrobeAtlas)
+  s
 }
 strategy_rhs <- function(f) if (nlevels(droplevels(factor(f))) > 1) "+ strategy" else ""
 strategy_pair <- function(a, b) { a <- as.character(a); b <- as.character(b); ifelse(a <= b, paste(a, b, sep = " x "), paste(b, a, sep = " x ")) }
@@ -254,19 +273,20 @@ strategy_table <- function(group, strategy, what = "samples") {
 raw <- read.delim(CFG$sample_file, quote = "", comment.char = "", stringsAsFactors = FALSE, check.names = FALSE, fill = FALSE)
 need <- c(CFG$id_table, CFG$biom_id, CFG$group_col, CFG$cluster_col, "Latitude", "Longitude", "alpha_total_n_reads")
 miss <- setdiff(need, names(raw)); if (length(miss)) stop("Missing columns in ", CFG$sample_file, ": ", paste(miss, collapse = ", "))
-tab <- raw[raw[[CFG$group_col]] %in% c(CFG$alpine_value, CFG$lowland_value), ]
+tab <- raw[raw[[CFG$group_col]] %in% c(CFG$alpine_value, CFG$lowland_value, "Perialpine"), ]
 tab <- tab[is.finite(tab$Latitude) & is.finite(tab$Longitude) & is.finite(tab$alpha_total_n_reads) & tab$alpha_total_n_reads >= CFG$rare_depth, ]
 env <- read.csv(CFG$env_file, check.names = FALSE, stringsAsFactors = FALSE); env <- env[!duplicated(env[[CFG$id_env]]), ]
 mm <- match(tab[[CFG$id_table]], env[[CFG$id_env]]); tab <- tab[!is.na(mm), ]; env <- env[mm[!is.na(mm)], , drop = FALSE]
-is_alp <- tab[[CFG$group_col]] == CFG$alpine_value; strat_tab <- strategy_of(tab)
+is_alp <- tab[[CFG$group_col]] == CFG$alpine_value; is_peri <- tab[[CFG$group_col]] == "Perialpine"; strat_tab <- strategy_of(tab)
 rep_cols <- head(sort(grep("^rep_[0-9]+$", names(env), value = TRUE)), CFG$lowland_reps)
-alp_ix <- which(is_alp); low_ix <- sort(unique(unlist(lapply(rep_cols, function(rc) which(!is_alp & yes(env[[rc]]))))))
+alp_ix <- which(is_alp); low_ix <- sort(unique(unlist(lapply(rep_cols, function(rc) which(!is_alp & !is_peri & yes(env[[rc]]))))))
+peri_ix <- sort(unique(unlist(lapply(rep_cols, function(rc) which(is_peri & yes(env[[rc]]))))))          # perialpine: a reference in panel B only
 message(sprintf("%d alpine samples and %d lowland samples (the union of %d replicates) have environmental data", length(alp_ix), length(low_ix), length(rep_cols)))
 if (length(alp_ix) < 50) stop("fewer than 50 alpine samples with environmental data: check CFG$id_table / CFG$id_env")
 has_low <- length(low_ix) >= 50; if (!has_low) { low_ix <- integer(0); message("No lowland replicate with environmental data (columns rep_XX): alpine only") }
 
 message("Reading the BIOM: ", CFG$biom_file)
-use <- c(alp_ix, low_ix); biom <- rbiom::read_biom(CFG$biom_file); ids <- intersect(tab[[CFG$biom_id]][use], biom$samples); biom <- biom[ids]
+use <- c(alp_ix, low_ix, peri_ix); biom <- rbiom::read_biom(CFG$biom_file); ids <- intersect(tab[[CFG$biom_id]][use], biom$samples); biom <- biom[ids]
 X <- to_sparse(biom$counts); X <- X[rownames(X) != "Unmapped", , drop = FALSE]; rm(biom); invisible(gc())
 col_of <- match(tab[[CFG$biom_id]], colnames(X))
 tax <- NULL
@@ -280,6 +300,7 @@ if (!is.null(tax) && !is.null(CFG$tax_exclude) && nzchar(CFG$tax_exclude)) {    
 }
 tot <- Matrix::colSums(X); good <- !is.na(col_of) & tot[pmax(col_of, 1)] >= CFG$rare_depth
 alp_ix <- alp_ix[good[alp_ix]]; low_ix <- low_ix[good[low_ix]]; if (length(low_ix) < 50) { has_low <- FALSE; low_ix <- integer(0) }
+peri_ix <- peri_ix[good[peri_ix]]; if (length(peri_ix) < 30) peri_ix <- integer(0); message(sprintf("%d perialpine samples (reference in panel B)", length(peri_ix)))
 if (length(alp_ix) < 50) stop("fewer than 50 alpine samples with reads in the BIOM")
 strategy_table(ifelse(seq_len(nrow(tab)) %in% alp_ix, "Alpine", "Lowland")[c(alp_ix, low_ix)], strat_tab[c(alp_ix, low_ix)], "analysed samples")
 Prel <- X %*% Matrix::Diagonal(x = 1 / tot); Xcnt <- X; rm(X)                                                    # (the counts are kept for the CLR of panel C)
@@ -334,11 +355,13 @@ unit_data <- function(idx) {
 ## ---- 3. Niche breadth and alpine affinity of every OTU in every draw ---------------------------------------------------------------------------------------
 niche_otu <- function(P, X, isA, nperm, strata = NULL) {          # P: units x OTUs (relative abundances), X: units x axes (z-scored), isA: alpine units; strata: permute within (sequencing strategy)
   W <- t(P); W <- W / pmax(rowSums(W), 1e-300); n <- ncol(W); X2 <- X^2; a <- as.numeric(isA)
-  sl <- if (!is.null(strata) && length(unique(strata)) > 1) split(seq_len(n), as.character(strata)) else NULL
-  perm <- function() { if (is.null(sl)) return(sample.int(n)); o <- seq_len(n); for (g in sl) o[g] <- g[sample.int(length(g))]; o }
+  st <- if (!is.null(strata) && length(unique(strata)) > 1) as.character(strata) else rep("all", n)
+  perm_in <- function(key) { sl <- split(seq_len(n), key); function() { o <- seq_len(n); for (g in sl) o[g] <- g[sample.int(length(g))]; o } }
+  perm_env <- perm_in(paste(ifelse(isA, "A", "L"), st))         # the environment: within the alpine and within the lowland units (and strategies)
+  perm_lab <- perm_in(st)                                       # the group labels: across the groups, within strategies
   obs <- rowMeans(W %*% X2 - (W %*% X)^2); sh <- as.numeric(W %*% a)
   s1 <- s2 <- h1 <- h2 <- numeric(nrow(W))
-  for (b in seq_len(nperm)) { idx <- perm(); v <- rowMeans(W %*% X2[idx, , drop = FALSE] - (W %*% X[idx, , drop = FALSE])^2); s1 <- s1 + v; s2 <- s2 + v^2; h <- as.numeric(W %*% a[idx]); h1 <- h1 + h; h2 <- h2 + h^2 }
+  for (b in seq_len(nperm)) { idx <- perm_env(); v <- rowMeans(W %*% X2[idx, , drop = FALSE] - (W %*% X[idx, , drop = FALSE])^2); s1 <- s1 + v; s2 <- s2 + v^2; jdx <- perm_lab(); h <- as.numeric(W %*% a[jdx]); h1 <- h1 + h; h2 <- h2 + h^2 }
   mu <- s1 / nperm; hm <- h1 / nperm
   list(z = (obs - mu) / sqrt(pmax(s2 / nperm - mu^2, 1e-12)), ratio = obs / pmax(mu, 1e-12), share = sh, z_share = (sh - hm) / sqrt(pmax(h2 / nperm - hm^2, 1e-12)),
        marginality = sqrt(rowSums((W %*% X)^2) / ncol(X)), occ_alp = colMeans(P[isA, , drop = FALSE] > 0), occ_low = colMeans(P[!isA, , drop = FALSE] > 0))
@@ -427,7 +450,7 @@ ns <- n_cont(sp_rows); oth <- otu[otu$category == "Not specialist" & otu$occ_alp
 cont_tab <- bind_rows(data.frame(set = "Alpine specialists", continents = ns$continents), data.frame(set = "Other alpine OTUs", continents = no$continents)); cont_tab$continents <- pmin(cont_tab$continents, 4)
 cont_sum <- cont_tab %>% count(set, continents) %>% group_by(set) %>% mutate(share = n / sum(n)) %>% ungroup() %>% as.data.frame(); write.csv(cont_sum, out_t("continent_occupancy.csv"), row.names = FALSE)
 spec$alpine_clusters <- as.integer(ns$clusters); spec$continents <- as.integer(ns$continents); write.csv(spec, out_t("alpine_specialist_otus.csv"), row.names = FALSE)
-message(sprintf("  continents occupied: alpine specialists median %d (%.0f%% in a single continent) vs other alpine OTUs median %d (%.0f%%); clusters occupied: specialists median %d, others median %d", median(ns$continents), 100 * mean(ns$continents == 1), median(no$continents), 100 * mean(no$continents == 1), median(ns$clusters), median(no$clusters)))
+try(message(sprintf("  continents occupied: alpine specialists median %d (%.0f%% in a single continent) vs other alpine OTUs median %d (%.0f%%); clusters occupied: specialists median %d, others median %d", median(ns$continents), 100 * mean(ns$continents == 1), median(no$continents), 100 * mean(no$continents == 1), median(ns$clusters), median(no$clusters))), silent = TRUE)   # (no other alpine OTUs: nothing to compare)
 # --- one dot per mountain range, and the estimated number of specialist OTUs per sample at the same sequencing depth and share of unmapped reads
 us_all <- if (all(c("unmapped_raw_counts", "total_raw_counts") %in% names(tab))) tab$unmapped_raw_counts / tab$total_raw_counts else rep(NA_real_, nrow(tab)); us_all[!is.finite(us_all)] <- median(us_all[is.finite(us_all)], na.rm = TRUE); us_all <- pmin(pmax(us_all, 0), 1)
 dat_s$log10_reads <- log10(tab$alpha_total_n_reads[an_ix]); dat_s$unmapped_share <- us_all[an_ix]
@@ -437,7 +460,18 @@ rng_keep <- rng_all$range[rng_all$clusters >= CFG$min_range_clusters]
 message(sprintf("Spatial units: %s: %d with alpine samples, %d with at least %d clusters (analysed): %s", region_kind, nrow(rng_all), length(rng_keep), CFG$min_range_clusters, paste(sprintf("%s (%d clusters, %d samples)", head(rng_all$range[order(-rng_all$samples)], 6), head(rng_all$clusters[order(-rng_all$samples)], 6), head(sort(rng_all$samples, decreasing = TRUE), 6)), collapse = ", ")))
 cap_s <- function(ix) unlist(lapply(split(ix, paste(dat_s$cluster[ix], dat_s$range[ix])), function(i) if (length(i) > CFG$max_per_cluster) sample(i, CFG$max_per_cluster) else i), use.names = FALSE)
 ia_s <- which(dat_s$group == "Alpine" & dat_s$range %in% rng_keep); il_s <- cap_s(which(dat_s$group == "Lowland")); if (length(il_s) > CFG$max_lowland_ref) il_s <- sample(il_s, CFG$max_lowland_ref)
-ms <- dat_s[c(cap_s(ia_s), il_s), ]; ms$range <- factor(ifelse(ms$group == "Lowland", "Lowland", ms$range), levels = c("Lowland", rng_keep)); ms$cluster <- factor(ms$cluster); ms$strategy <- droplevels(ms$strategy); str_ref <- levels(ms$strategy)[1]
+dp <- NULL
+if (length(peri_ix)) {                                                                              # the perialpine reference: at most max_per_cluster per cluster, at most max_lowland_ref samples
+  Pp <- Prel[sp_rows, col_of[peri_ix], drop = FALSE]
+  dp <- data.frame(cluster = cl_all[peri_ix], group = "Perialpine", lat = tab$Latitude[peri_ix], lon = tab$Longitude[peri_ix], share = as.numeric(Matrix::colSums(Pp)), n_spec = as.numeric(Matrix::colSums(Pp > 0)),
+                   strategy = strat_tab[peri_ix], stringsAsFactors = FALSE)
+  dp$bioproject <- if ("bioproject" %in% names(tab)) as.character(tab$bioproject[peri_ix]) else NA_character_; dp$sample <- as.character(tab[[CFG$id_table]][peri_ix])
+  dp$range <- "Perialpine"; dp$continent <- NA_character_; dp$log10_reads <- log10(tab$alpha_total_n_reads[peri_ix]); dp$unmapped_share <- us_all[peri_ix]
+  kp <- unlist(lapply(split(seq_len(nrow(dp)), dp$cluster), function(i) if (length(i) > CFG$max_per_cluster) sample(i, CFG$max_per_cluster) else i), use.names = FALSE)
+  if (length(kp) > CFG$max_lowland_ref) kp <- sample(kp, CFG$max_lowland_ref); dp <- dp[kp, ]
+  message(sprintf("  perialpine reference: %d samples, mean share of the reads from alpine specialists %.3f%%", nrow(dp), 100 * mean(dp$share)))
+}
+ms <- bind_rows(dat_s[c(cap_s(ia_s), il_s), ], dp); ms$range <- factor(ifelse(ms$group %in% c("Lowland", "Perialpine"), ms$group, ms$range), levels = c("Lowland", if (!is.null(dp)) "Perialpine", rng_keep)); ms$cluster <- factor(ms$cluster); ms$strategy <- droplevels(ms$strategy); str_ref <- levels(ms$strategy)[1]
 std_reads <- median(ms$log10_reads[ms$group == "Alpine"]); std_un <- median(ms$unmapped_share[ms$group == "Alpine"])
 f_rng <- as.formula(paste("n_spec ~ range", strategy_rhs(ms$strategy), "+ s(log10_reads, k = 4) +", if (sd(ms$unmapped_share) > 1e-6) "s(unmapped_share, k = 4) +", "s(cluster, bs = \"re\")"))
 mR <- if (length(rng_keep) >= 3) tryCatch(mgcv::bam(f_rng, family = mgcv::nb(), data = ms, method = "fREML", discrete = TRUE), error = function(e) { message("  range model failed: ", conditionMessage(e)); NULL }) else NULL
@@ -446,22 +480,22 @@ if (!is.null(mR)) { nd <- data.frame(range = factor(levels(ms$range), levels = l
   pr <- predict(mR, nd, type = "link", se.fit = TRUE, exclude = "s(cluster)", newdata.guaranteed = TRUE)
   rng_est <- data.frame(range = levels(ms$range), est = exp(pr$fit), lo = exp(pr$fit - 1.96 * pr$se.fit), hi = exp(pr$fit + 1.96 * pr$se.fit), stringsAsFactors = FALSE)
   rng_est$raw_mean <- as.numeric(tapply(ms$n_spec, ms$range, mean))[match(rng_est$range, levels(ms$range))]
-  rng_est$distinct_specialists_observed <- vapply(rng_est$range, function(r) { w <- which(dat_s$range == r & dat_s$group == "Alpine"); if (r == "Lowland" || !length(w)) NA_integer_ else sum(Matrix::rowSums(Psp[, w, drop = FALSE] > 0) > 0) }, 1L)
+  rng_est$distinct_specialists_observed <- vapply(rng_est$range, function(r) { w <- which(dat_s$range == r & dat_s$group == "Alpine"); if (r %in% c("Lowland", "Perialpine") || !length(w)) NA_integer_ else sum(Matrix::rowSums(Psp[, w, drop = FALSE] > 0) > 0) }, 1L)
   rng_est <- left_join(rng_est, rng_all, by = "range"); write.csv(rng_est, out_t("range_specialist_estimates.csv"), row.names = FALSE)
-  ra <- rng_est[rng_est$range != "Lowland", ]; ra <- ra[order(-ra$est), ]
+  ra <- rng_est[!rng_est$range %in% c("Lowland", "Perialpine"), ]; ra <- ra[order(-ra$est), ]
   message(sprintf("  estimated alpine specialist OTUs per sample at the same depth (median %.0f reads) and unmapped share (%.1f%%): %s; lowland reference %.2f", 10^std_reads, 100 * std_un, paste(sprintf("%s %.1f", head(ra$range, 4), head(ra$est, 4)), collapse = ", "), rng_est$est[rng_est$range == "Lowland"]))
   message(sprintf("  model of the number of specialist OTUs per sample: depth smooth edf %.1f, unmapped-share smooth edf %.1f", summary(mR)$s.table["s(log10_reads)", "edf"], if ("s(unmapped_share)" %in% rownames(summary(mR)$s.table)) summary(mR)$s.table["s(unmapped_share)", "edf"] else NA)) }
 wm <- tryCatch(ggplot2::map_data("world"), error = function(e) NULL)
-rd <- if (!is.null(rng_est)) rng_est[rng_est$range != "Lowland", ] else rng_all[rng_all$range %in% rng_keep, ]; if (is.null(rng_est)) rd$est <- rd$mean_share_of_reads
+rd <- if (!is.null(rng_est)) rng_est[!rng_est$range %in% c("Lowland", "Perialpine"), ] else rng_all[rng_all$range %in% rng_keep, ]; if (is.null(rng_est)) rd$est <- rd$mean_share_of_reads
 rd_few <- rng_all[!rng_all$range %in% rng_keep, ]                                                                    # ranges with too few clusters for an estimate: a grey open circle
 pMap <- ggplot() + (if (!is.null(wm)) geom_polygon(data = wm, aes(long, lat, group = group), fill = "grey92", colour = NA)) + geom_point(data = rd_few, aes(lon, lat), shape = 1, colour = "grey35", size = 2.2, stroke = 0.7) + geom_point(data = rd[order(rd$est), ], aes(lon, lat, colour = est, size = clusters), alpha = 0.9) +
   geom_text(data = transform(head(rd[order(-rd$est), ], CFG$n_range_labels), hj = ifelse(lon > 140, 1, ifelse(lon < -140, 0, 0.5))), aes(lon, lat, label = sub("\\s*\\(.*$", "", range), hjust = hj), vjust = -1.4, size = 2.3, check_overlap = TRUE, show.legend = FALSE, colour = "grey20", inherit.aes = FALSE) +
   scale_colour_viridis_c(option = "magma", direction = -1, name = if (is.null(rng_est)) "Share of reads" else "Estimated specialist\nOTUs per sample") + scale_size_continuous(range = c(2.2, 7), name = "Clusters") +
   coord_fixed(1.25, xlim = c(-180, 180), ylim = c(-60, 80), expand = FALSE) + labs(x = NULL, y = NULL, title = sprintf("Where: one dot per mountain range (%d ranges; grey circle: %d with too few clusters)", nrow(rd) + nrow(rd_few), nrow(rd_few))) + theme_s + theme(legend.position = "bottom", legend.key.width = unit(0.9, "cm"), legend.title = element_text(size = 8), legend.text = element_text(size = 7.5), legend.box = "horizontal")
 pRng <- ggplot() + theme_void() + labs(title = "Estimated number per mountain range - not available")
-if (!is.null(rng_est)) { rp <- rng_est[order(rng_est$est), ]; rp <- tail(rp, 31); if (!"Lowland" %in% rp$range) rp <- rbind(rng_est[rng_est$range == "Lowland", ], rp); rp <- rp[order(rp$est), ]; rp$lab <- ifelse(is.na(rp$clusters), as.character(rp$range), sprintf("%s (%d; %.0f%% of reads)", rp$range, rp$clusters, 100 * rp$mean_share_of_reads)); rp$lab <- factor(rp$lab, levels = rp$lab); rp$kind <- ifelse(rp$range == "Lowland", "Lowland", "Alpine")
+if (!is.null(rng_est)) { rp <- rng_est[order(rng_est$est), ]; rp <- tail(rp, 31); rp <- rbind(rng_est[rng_est$range %in% c("Lowland", "Perialpine") & !rng_est$range %in% rp$range, ], rp); rp <- rp[order(rp$est), ]; rp$lab <- ifelse(is.na(rp$clusters), as.character(rp$range), sprintf("%s (%d; %.0f%% of reads)", rp$range, rp$clusters, 100 * rp$mean_share_of_reads)); rp$lab <- factor(rp$lab, levels = rp$lab); rp$kind <- ifelse(rp$range %in% c("Lowland", "Perialpine"), as.character(rp$range), "Alpine")
   pRng <- ggplot(rp, aes(y = lab)) + geom_linerange(aes(xmin = lo, xmax = hi, colour = kind), linewidth = 0.5) + geom_point(aes(x = raw_mean), shape = 1, size = 1.8, colour = "grey35") + geom_point(aes(x = est, colour = kind), size = 2.2) +
-    scale_colour_manual(values = c(Alpine = "#C0392B", Lowland = "#7A9A7E"), guide = "none") + scale_x_continuous(expand = expansion(mult = c(0.02, 0.05))) +
+    scale_colour_manual(values = c(Alpine = "#C0392B", Lowland = "#7A9A7E", Perialpine = "#4FA3A5"), guide = "none") + scale_x_continuous(expand = expansion(mult = c(0.02, 0.05))) +
     labs(x = "Specialist OTUs per sample\n(filled: same depth and unmapped\nshare, 95% interval; open: raw)", y = NULL, title = "How many per mountain range?") + theme_s + theme(axis.text.y = element_text(size = 6.5), axis.title.x = element_text(size = 8.5), plot.title.position = "plot") }
 pCont <- ggplot(cont_sum, aes(factor(continents, levels = 1:4, labels = c("1", "2", "3", "4+")), share, fill = set)) + geom_col(position = position_dodge(width = 0.8), width = 0.75, colour = "grey30", linewidth = 0.2) +
   scale_fill_manual(values = c("Alpine specialists" = "#C0392B", "Other alpine OTUs" = "grey70"), name = NULL) + scale_y_continuous(labels = scales::percent) + labs(x = "Continents occupied", y = "Share of the OTUs", title = "How widespread?") + theme_s + theme(legend.position = "bottom", legend.text = element_text(size = 7), plot.title.position = "plot") + guides(fill = guide_legend(nrow = 2))
@@ -522,10 +556,10 @@ leg_grob <- tryCatch({ g <- ggplotGrob(leg_plot); i <- grep("^guide-box", vapply
 
 ## ---- 7. Figure -----------------------------------------------------------------------------------------------------------------------------------------------
 theme_s <- theme_s
-cap <- sprintf(paste0("Figure 6. Alpine specialist OTUs (%d of %d tested OTUs). Specialist: the niche breadth in the pooled alpine + lowland environment (abundance-weighted variance of z-scored climate, soil and terrain principal components of the units) is narrower than a permutation null (permutations within sequencing strategies; z <= -%.2f and at least %.0f%% below the null mean) and at least %.0f%% of the abundance is in alpine units, above chance (random draws of one sample per unit, a cluster split by mountain range or 5-degree cell, %d draws, calls in at least %.0f%% of them). ",
+cap <- sprintf(paste0("Figure 6. Alpine specialist OTUs (%d of %d tested OTUs). Specialist: the niche breadth in the pooled alpine + lowland environment (abundance-weighted variance of z-scored climate, soil and terrain principal components of the units) is narrower than a permutation null that permutes the environment within the alpine and within the lowland units (and within sequencing strategies: an OTU is narrow only if narrower than random units of its own group; z <= -%.2f and at least %.0f%% below the null mean) and at least %.0f%% of the abundance is in alpine units, above chance (random draws of one sample per unit, a cluster split by mountain range or 5-degree cell, %d draws, calls in at least %.0f%% of them). ",
                       "A: taxonomic tree of the %d families with the most alpine specialist OTUs (bars: number of specialist OTUs, in brackets their share of the OTUs of the family; * enriched, Fisher test, FDR < 0.05; colours: phyla). ",
                       "B: one dot per mountain range (colour: the estimated number of alpine specialist OTUs per sample at the same sequencing depth, share of unmapped reads and sequencing strategy (amplicon); size: number of clusters; grey open circle: a range with too few clusters, i.e. independent studies, for an estimate) and the number of continents where the OTUs occur (alpine specialists vs the other alpine OTUs). ",
-                      "C: partial effect of the day of the year (cyclic) and of the soil depth on the CLR abundance of the specialists of each phylum (parts of the composition: specialists of the phyla shown, other specialists, all other reads; the same colours as the tree of A, one legend for both panels) and of all specialists together (2-part log ratio; another scale), GAMs on alpine samples with sequencing strategy, log10 depth, unmapped share, coordinates and a random cluster effect. B, right: the estimated number of alpine specialist OTUs per sample for every mountain range with at least a few clusters (number of clusters and the mean share of the reads from specialists over all samples in brackets; filled: expected number at the median alpine sequencing depth and share of unmapped reads, for the most frequent sequencing strategy, from a negative binomial GAM with a random cluster effect, 95%% interval; open: raw mean; green: lowland reference)."),
+                      "C: partial effect of the day of the year (cyclic) and of the soil depth on the CLR abundance of the specialists of each phylum (parts of the composition: specialists of the phyla shown, other specialists, all other reads; the same colours as the tree of A, one legend for both panels) and of all specialists together (2-part log ratio; another scale), GAMs on alpine samples with sequencing strategy, log10 depth, unmapped share, coordinates and a random cluster effect. B, right: the estimated number of alpine specialist OTUs per sample for every mountain range with at least a few clusters (number of clusters and the mean share of the reads from specialists over all samples in brackets; filled: expected number at the median alpine sequencing depth and share of unmapped reads, for the most frequent sequencing strategy, from a negative binomial GAM with a random cluster effect, 95%% interval; open: raw mean; green: lowland and teal: perialpine reference, non-alpine samples within 20 km of an alpine area)."),
                nrow(spec), nrow(otu), CFG$z_cut, 100 * CFG$min_effect, 100 * CFG$alpine_share_min, CFG$n_draws, 100 * CFG$min_draw_frac, nrow(fs))
 cl_ <- strwrap(cap, 250); H <- max(10, 0.15 * tp$n + 3.2)
 # the right block: 12 equal columns; top row: the map (6), the continents (2) and the mountain ranges (4); middle row: season (6) and soil depth (6); bottom row: their shared legend

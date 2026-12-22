@@ -3,8 +3,10 @@
 #
 # Question: do alpine soils differ MORE from each other with distance than lowland soils do (alpine samples more dissimilar
 #   at the same geographic distance, and/or dissimilarity rising faster with distance)? And how different are the alpine communities of
-#   different mountain ranges? Two groups: alpine, and lowland = non-alpine samples more than PERIALPINE_KM from an alpine polygon (column
-#   perialpine_alpine from microbeatlas_filter_data.R; the "peri-alpine" samples closer than that are not used here).
+#   different mountain ranges? Three groups (v2026-12-21): alpine; perialpine = non-alpine samples within PERIALPINE_KM (20 km) of an alpine
+#   polygon; lowland = the other non-alpine samples (column perialpine_alpine from microbeatlas_filter_data.R). Every test is a group against
+#   another (alpine - lowland, perialpine - lowland, alpine - perialpine). The UMAP shows perialpine samples in the overview panel; its test
+#   and spread compare alpine with lowland.
 #
 # DESIGN (n_rep replicates; the same logic as script 2)
 #   * Pairs of samples are WITHIN a group: the distance decay of each group.
@@ -155,7 +157,7 @@ CFG <- list(
   biom_file   = filtered_biom,  # written by the Snakemake rule filter_biom
   biom_id     = "Accessions",   # column of the sample table that matches the BIOM sample IDs
   group_col   = "perialpine_alpine",                       # Lowland / Perialpine / Alpine (microbeatlas_filter_data.R)
-  groups      = c("Lowland", "Alpine"),                    # the groups used, in this order (the peri-alpine samples are not used)
+  groups      = c("Lowland", "Perialpine", "Alpine"),      # the groups used, in this order (lowland = the reference; drop "Perialpine" for two groups)
   n_rep       = 40,             # replicates: each draws the samples (one per cluster, even cut) and the pairs again from scratch
   n_per_group = 1000,           # at most this many samples per group and replicate (the same number in every group: the smallest decides)
   even_cell_deg = 5,            # groups are cut down evenly over latitude / longitude cells of this size (degrees)
@@ -202,7 +204,7 @@ CFG <- list(
   rep_dots    = TRUE,           # panels A, B: also a small dot per replicate and bin (the n_rep replicates)
   points_max  = 40000,          # pairs drawn as points (random subset; the models use all pairs)
   point_alpha = 0.05,
-  cols        = c(Lowland = "#7C9885", Alpine = "#2B6CB0"),
+  cols        = c(Lowland = "#7C9885", Perialpine = "#4FA3A5", Alpine = "#2B6CB0"),
   n_top_ranges = 14,            # panels C, D: the ranges with the most alpine samples get a colour (and links on the map); the others are "Other ranges"
   range_each_continent = TRUE,  # ... and so does the largest range of every continent (if it has at least range_min_samples alpine samples), so that no continent is missing
   range_min_samples = 30,
@@ -317,13 +319,27 @@ design_at <- function(m, newdata) {
 # WGS (16S reads of shotgun metagenomes); samples without a run are UNKNOWN. The most frequent level is the reference: curves are drawn for it, and
 # alpine is compared with lowland at the same strategy. A model whose data hold a single level leaves the term out. For pairs of samples, the
 # pair of strategies (e.g. "AMPLICON x WGS") is the fixed effect.
-strategy_of <- function(tab) {
+# The run table holds the SRA library strategies (AMPLICON, WGS, RNA-SEQ, WGA, CLONE, EST, ...). They are grouped (STRATEGY_GROUPS; the column of the
+# table keeps the raw value): AMPLICON; WGS = shotgun DNA (WGS, WGA, WCS); RNA-SEQ = metatranscriptomes; everything else and UNKNOWN = OTHER. A group with
+# fewer than STRATEGY_MIN_N samples (of the table given) joins OTHER.
+STRATEGY_GROUPS <- c(AMPLICON = "AMPLICON", WGS = "WGS", WGA = "WGS", WCS = "WGS", "RNA-SEQ" = "RNA-SEQ")
+STRATEGY_MIN_N <- 30
+strategy_of <- function(tab, quiet = FALSE) {
   if (!"strategy" %in% names(tab)) {
     message("WARNING: the sample table has no column 'strategy' (written by microbeatlas_filter_data.R): the models are NOT adjusted for the sequencing strategy")
     return(factor(rep("UNKNOWN", nrow(tab))))
   }
-  s <- toupper(trimws(as.character(tab$strategy))); s[is.na(s) | !nzchar(s) | s == "NA"] <- "UNKNOWN"
-  factor(s, levels = names(sort(table(s), decreasing = TRUE)))
+  raw <- toupper(trimws(as.character(tab$strategy))); raw[is.na(raw) | !nzchar(raw) | raw == "NA"] <- "UNKNOWN"
+  s <- unname(STRATEGY_GROUPS[raw]); s[is.na(s)] <- "OTHER"
+  small <- setdiff(names(which(table(s) < STRATEGY_MIN_N)), "OTHER"); s[s %in% small] <- "OTHER"
+  if (!quiet && length(unique(raw)) > 1) {
+    tb <- table(raw, s); grp <- sort(unique(s))
+    message("Sequencing strategy groups (raw SRA strategy -> group, samples): ", paste(vapply(grp, function(g) sprintf("%s = %s", g, paste(sprintf("%s %d", rownames(tb)[tb[, g] > 0], tb[tb[, g] > 0, g]), collapse = ", ")), ""), collapse = " | "))
+    if (length(small)) message("  groups with fewer than ", STRATEGY_MIN_N, " samples moved to OTHER: ", paste(small, collapse = ", "))
+  }
+  s <- factor(s, levels = names(sort(table(s), decreasing = TRUE)))
+  if ("AMPLICON" %in% levels(s)) s <- relevel(s, "AMPLICON")                                    # amplicon is the reference (the most frequent in MicrobeAtlas)
+  s
 }
 strategy_rhs <- function(f) if (nlevels(droplevels(factor(f))) > 1) "+ strategy" else ""
 strategy_pair <- function(a, b) { a <- as.character(a); b <- as.character(b); ifelse(a <= b, paste(a, b, sep = " x "), paste(b, a, sep = " x ")) }
@@ -495,6 +511,7 @@ umap_pick <- function(pool, n, thin = TRUE) {
 n_umap   <- min(CFG$umap_n, sum(meta$group == "Alpine"))
 alp_umap <- umap_pick(meta[meta$group == "Alpine", ], n_umap, thin = FALSE)
 low_umap <- umap_pick(meta[meta$group == "Lowland", ], n_umap)
+peri_umap <- if ("Perialpine" %in% CFG$groups) umap_pick(meta[meta$group == "Perialpine", ], n_umap) else meta[0, ]   # as many perialpine samples (if there are)
 # the mountain range of every alpine sample; the n_top_ranges ranges with the most samples get a colour (UMAP, map), the others are "Other ranges"
 alp_umap$region <- region_of(alp_umap$lon, alp_umap$lat)
 excl_found <- intersect(CFG$range_exclude, unique(alp_umap$region))                           # ranges left out of the comparison of ranges
@@ -547,7 +564,7 @@ reg_grid <- if (isTRUE(CFG$s8_all_nodes)) reg_all else reg_keep                 
 reg_warn <- unique(c(reg_warn, reg_all[reg_n[reg_all] < CFG$region_warn_clusters]))             # ranges with few clusters (a dagger in S8)
 reg_pair_set <- c(reg_all, reg_excl)
 message(sprintf("Range comparison: %d alpine clusters; the top ranges and their clusters: %s", nrow(region_sets[[1]]), if (length(reg_keep)) paste(sprintf("%s (%d)", reg_keep, reg_n[reg_keep]), collapse = ", ") else "none"))
-all_ids <- unique(c(unlist(lapply(analyses, function(a) unlist(lapply(a$sel, `[[`, "id")))), alp_umap$id, low_umap$id, unlist(lapply(region_sets, `[[`, "id"))))
+all_ids <- unique(c(unlist(lapply(analyses, function(a) unlist(lapply(a$sel, `[[`, "id")))), alp_umap$id, low_umap$id, peri_umap$id, unlist(lapply(region_sets, `[[`, "id"))))
 message(length(all_ids), " distinct samples across all analyses and replicates")
 
 to_sparse <- function(m) {
@@ -870,21 +887,21 @@ if (isTRUE(CFG$loo) && CFG$df_dist == 1 && all(c("Alpine", "Lowland") %in% main$
 # two components are the starting layout). No distance matrix between all samples is computed, so it takes a few minutes.
 for (pkg in c("uwot", "RSpectra")) if (!requireNamespace(pkg, quietly = TRUE)) stop("the UMAP needs the R package ", pkg, " (conda: r-", tolower(pkg), "; add it to envs/r_analyses/environment.yml)")
 umap_file <- file.path(out_folder, "umap_result.rds")
-umap_ids <- c(alp_umap$id, low_umap$id)
+umap_ids <- c(alp_umap$id, low_umap$id, peri_umap$id)
 umap_key <- list(n = length(umap_ids), chars = sum(nchar(umap_ids)), top = CFG$umap_top_otus, pcs = CFG$umap_pcs, nn = CFG$umap_neighbors, md = CFG$umap_min_dist,
-                 seed = CFG$umap_seed, rare = CFG$rare_depth, test = TEST_MODE, v = 2)
+                 seed = CFG$umap_seed, rare = CFG$rare_depth, test = TEST_MODE, v = 3)
 nm <- NULL; pcs_keep <- NULL
 if (REUSE_FITS && file.exists(umap_file)) { umap_cached <- readRDS(umap_file); if (identical(umap_cached$key, umap_key)) { nm <- umap_cached$nm; pcs_keep <- umap_cached$pcs; message("Reusing the saved UMAP: ", umap_file) } }
 if (is.null(nm)) {
-  S <- bind_rows(alp_umap, low_umap) %>% filter(id %in% colnames(X_all))
+  S <- bind_rows(alp_umap, low_umap, peri_umap) %>% filter(id %in% colnames(X_all))
   X <- X_all[, S$id, drop = FALSE]; tot <- Matrix::colSums(X); ok <- tot >= CFG$rare_depth
   S <- S[ok, ]; X <- X[, ok, drop = FALSE]; tot <- tot[ok]
   Prel <- X %*% Matrix::Diagonal(x = 1 / tot)
   rs <- Matrix::rowSums(Prel); top <- order(rs, decreasing = TRUE)[seq_len(min(CFG$umap_top_otus, nrow(Prel)))]
   Hraw <- sqrt(as.matrix(Matrix::t(Prel[top, , drop = FALSE])))                           # samples x the most abundant OTUs, Hellinger-transformed
   kpc <- min(CFG$umap_pcs, ncol(Hraw) - 1, nrow(Hraw) - 1)
-  message(sprintf("UMAP: %d samples (%d alpine, %d lowland) x %d OTUs (%.1f%% of all reads), %d principal components",
-                  nrow(Hraw), sum(S$group == "Alpine"), sum(S$group == "Lowland"), ncol(Hraw), 100 * sum(rs[top]) / sum(rs), kpc))
+  message(sprintf("UMAP: %d samples (%d alpine, %d lowland, %d perialpine) x %d OTUs (%.1f%% of all reads), %d principal components",
+                  nrow(Hraw), sum(S$group == "Alpine"), sum(S$group == "Lowland"), sum(S$group == "Perialpine"), ncol(Hraw), 100 * sum(rs[top]) / sum(rs), kpc))
   Hc <- sweep(Hraw, 2, colMeans(Hraw)); rm(Hraw)
   sv <- RSpectra::svds(Hc, k = kpc); pcs <- sv$u %*% diag(sv$d, nrow = kpc); rm(Hc, sv)
   emb <- uwot::umap(pcs, n_neighbors = min(CFG$umap_neighbors, nrow(pcs) - 1), min_dist = CFG$umap_min_dist, metric = "euclidean",
@@ -897,7 +914,7 @@ nm$group <- factor(nm$group, levels = CFG$groups)
 nm$cl <- meta$cl[match(nm$id, meta$id)]                                                    # the cluster of every sample
 rc <- setNames(alp_umap$range_class, alp_umap$id); rg <- setNames(alp_umap$region, alp_umap$id)          # the range of every alpine sample (the embedding does not depend on it)
 nm$range <- ifelse(nm$group == "Alpine", unname(rg[nm$id]), NA_character_)
-nm$range_class <- ifelse(nm$group == "Alpine", unname(rc[nm$id]), "Lowland")
+nm$range_class <- ifelse(nm$group == "Alpine", unname(rc[nm$id]), as.character(nm$group))              # Lowland / Perialpine for the others
 write.csv(nm, out_t("umap_samples.csv"), row.names = FALSE)
 write.csv(data.frame(category = names(table(nm$range_class)), samples = as.integer(table(nm$range_class))), out_t("umap_summary.csv"), row.names = FALSE)
 
@@ -1031,8 +1048,9 @@ spread_boot <- function(csA, csL, B) {
 
 umap_space_lab <- c(umap2d = "UMAP (2D)", pcs = sprintf("Hellinger PCs (%dD)", ncol(pcs_keep)))
 spaces <- list(umap2d = as.matrix(nm[, c("UMAP1", "UMAP2")]), pcs = pcs_keep[nm$id, , drop = FALSE])
-d_grp <- data.frame(group = as.character(nm$group), cl = nm$cl, lon = nm$lon, lat = nm$lat, strategy = meta$strategy[match(nm$id, meta$id)], stringsAsFactors = FALSE)
-UP <- umap_pairs(d_grp, spaces, CFG$umap_test_rep, CFG$umap_test_pairs, 600)
+d_grp <- data.frame(group = ifelse(nm$group %in% c("Alpine", "Lowland"), as.character(nm$group), NA), cl = nm$cl, lon = nm$lon, lat = nm$lat, strategy = meta$strategy[match(nm$id, meta$id)], stringsAsFactors = FALSE)
+keep_ab <- !is.na(d_grp$group)                                                           # the test and the spread compare alpine with lowland
+UP <- umap_pairs(d_grp[keep_ab, ], lapply(spaces, function(X) X[keep_ab, , drop = FALSE]), CFG$umap_test_rep, CFG$umap_test_pairs, 600)
 sim_tab <- bind_rows(lapply(names(spaces), function(sp) cbind(space = sp, umap_sim_test(UP, sp))))
 write.csv(sim_tab, out_t("umap_similarity_test.csv"), row.names = FALSE)
 cs_list <- lapply(spaces, function(X) list(Alpine = cluster_summary(X[nm$group == "Alpine", , drop = FALSE], nm$cl[nm$group == "Alpine"]),
@@ -1060,7 +1078,7 @@ umap_cap <- sprintf("Text in C: the mean distance in the UMAP between two sample
 
 ## ---- 6. Figures -----------------------------------------------------------------------------------------------------------------
 x_scale <- scale_x_continuous(breaks = log10(c(1, 10, 100, 1000, 10000)), labels = c("1", "10", "100", "1,000", "10,000"))
-col_scales <- list(scale_colour_manual(values = CFG$cols, name = NULL, breaks = CFG$groups, labels = c(Lowland = "Lowland", Alpine = "Alpine")),
+col_scales <- list(scale_colour_manual(values = CFG$cols, name = NULL, breaks = CFG$groups, labels = c(Lowland = "Lowland", Perialpine = "Perialpine", Alpine = "Alpine")),
                    scale_fill_manual(values = CFG$cols, guide = "none"),
                    guides(colour = guide_legend(override.aes = list(size = 2.5, alpha = 1, linewidth = 1.2, linetype = "solid"))))
 set.seed(5)
@@ -1101,9 +1119,9 @@ pA <- decay_panel(main, "bray", "A"); pB <- decay_panel(main, "jaccard", "B")
 # note on the test are a panel of their own, to the right.
 pt_size  <- function(n) if (n < 1500) 1.5 else 0.9
 pt_alpha <- function(n) min(0.8, max(0.3, 4000 / n))                                       # visible with few points, not a blob with many
-cat_levels <- c(top_ranges, if (any(nm$range_class == "Other ranges")) "Other ranges", "Lowland")
+cat_levels <- c(top_ranges, if (any(nm$range_class == "Other ranges")) "Other ranges", if (any(nm$range_class == "Perialpine")) "Perialpine", "Lowland")
 n_cat <- table(factor(nm$range_class, levels = cat_levels))
-cols_cat <- c(range_cols, "Other ranges" = CFG$col_other_ranges, Lowland = CFG$col_lowland)[cat_levels]
+cols_cat <- c(range_cols, "Other ranges" = CFG$col_other_ranges, Perialpine = unname(CFG$cols["Perialpine"]), Lowland = CFG$col_lowland)[cat_levels]
 k_cat <- tapply(nm$cl, factor(nm$range_class, levels = cat_levels), function(x) length(unique(x)))
 lab_cat <- setNames(sprintf("%s (%s samples, %d clusters)", cat_levels, format(as.integer(n_cat), big.mark = ",", trim = TRUE), as.integer(k_cat)), cat_levels)
 nm$range_class <- factor(nm$range_class, levels = cat_levels)
@@ -1111,23 +1129,23 @@ cont_n <- tapply(as.integer(n_cat[top_ranges]), range_continent, sum); cont_orde
 rc_chr <- as.character(nm$range_class)
 cont_s <- ifelse(nm$group == "Alpine", ifelse(!is.na(range_continent[rc_chr]), range_continent[rc_chr], continent_of(nm$lat, nm$lon)), "Lowland")   # the continent of every sample
 extra <- setdiff(names(which(table(cont_s[nm$group == "Alpine"]) >= 10)), cont_order)                    # continents that have only samples of the uncoloured ranges
-overview <- if (isTRUE(CFG$umap_facet)) "Alpine vs lowland" else "All samples"
+overview <- if (isTRUE(CFG$umap_facet)) (if (any(nm$group == "Perialpine")) "Alpine, perialpine and lowland" else "Alpine vs lowland") else "All samples"
 facet_levels <- if (isTRUE(CFG$umap_facet)) c(overview, cont_order, extra) else overview
 alp_col <- unname(CFG$cols["Alpine"])
 fac <- bind_rows(lapply(facet_levels, function(f) {
-  fg <- if (f == overview) nm$group == "Alpine" else nm$group == "Alpine" & cont_s == f
+  fg <- if (f == overview) nm$group %in% c("Alpine", "Perialpine") else nm$group == "Alpine" & cont_s == f
   d <- data.frame(UMAP1 = nm$UMAP1, UMAP2 = nm$UMAP2, rc = rc_chr, group = as.character(nm$group), fg = fg, facet = f, stringsAsFactors = FALSE)
   d$col <- NA_character_; d$grp <- NA_character_
   by_range <- !(f == overview && isTRUE(CFG$umap_facet))                                         # the overview panel has one colour for all alpine samples
-  d$col[fg] <- if (by_range) unname(cols_cat[d$rc[fg]]) else alp_col
-  d$grp[fg] <- if (by_range) d$rc[fg] else "Alpine"
+  d$col[fg] <- if (by_range) unname(cols_cat[d$rc[fg]]) else ifelse(d$group[fg] == "Perialpine", unname(CFG$cols["Perialpine"]), alp_col)
+  d$grp[fg] <- if (by_range) d$rc[fg] else d$group[fg]
   d
 }))
 fac$facet <- factor(fac$facet, levels = facet_levels)
 ell_ranges <- top_ranges[top_ranges %in% names(which(table(nm$range_class) >= 10))]               # an ellipse needs enough samples
-ell_d <- fac[fac$fg & (fac$grp %in% ell_ranges | (fac$grp == "Alpine" & fac$facet == overview)), ]
+ell_d <- fac[fac$fg & (fac$grp %in% ell_ranges | (fac$grp %in% c("Alpine", "Perialpine") & fac$facet == overview)), ]
 if (isTRUE(CFG$umap_facet)) { low_e <- fac[fac$facet == overview & fac$group == "Lowland", ]; low_e$grp <- "Lowland"; low_e$col <- "#6B6B6B"; ell_d <- bind_rows(ell_d, low_e) }
-fg_d <- fac[fac$fg, ]; fg_d <- fg_d[order(match(fg_d$rc, c("Other ranges", top_ranges))), ]                    # the large ranges below, the small ones on top
+fg_d <- fac[fac$fg, ]; fg_d <- fg_d[order(fg_d$group == "Alpine", match(fg_d$rc, c("Other ranges", top_ranges))), ]     # perialpine below the alpine samples                    # the large ranges below, the small ones on top
 pC <- ggplot() +
   geom_point(data = fac[!fac$fg, ], aes(UMAP1, UMAP2), colour = "#D2D2D2", size = pt_size(nrow(nm)) * 0.8, alpha = 0.35, shape = 16) +
   geom_point(data = fg_d, aes(UMAP1, UMAP2, colour = col), size = pt_size(nrow(nm)), alpha = pt_alpha(nrow(nm)), shape = 16) +
@@ -1142,7 +1160,7 @@ for (cn in cont_order) {
   rg <- top_ranges[range_continent == cn]
   rows_l[[length(rows_l) + 1]] <- data.frame(label = lab_cat[rg], kind = "item", col = unname(range_cols[rg]), stringsAsFactors = FALSE)
 }
-rest_l <- c(if ("Other ranges" %in% cat_levels) "Other ranges", "Lowland")
+rest_l <- c(if ("Other ranges" %in% cat_levels) "Other ranges", if ("Perialpine" %in% cat_levels) "Perialpine", "Lowland")
 rows_l[[length(rows_l) + 1]] <- data.frame(label = "Not coloured", kind = "head", col = NA_character_, stringsAsFactors = FALSE)
 rows_l[[length(rows_l) + 1]] <- data.frame(label = lab_cat[rest_l], kind = "item", col = unname(cols_cat[rest_l]), stringsAsFactors = FALSE)
 note_l <- unlist(lapply(strsplit(umap_note, "\n")[[1]], function(l) strwrap(l, width = 54)))
@@ -1382,9 +1400,9 @@ if (!is.null(cell_stats) && length(reg_all) >= 3) {
   pD_leg <- leg_cell(pD)
 } else message("Range network: fewer than 3 ranges: panel D is left out")
 
-stat_txt <- paste("Statistics: one linear regression per metric on the pairs of all replicates with a group x distance interaction (distance centred at the reference distance); the stars are the tests of its terms (level at the reference distance and rise per 10-fold distance of A = alpine, L = lowland; A-L = alpine minus lowland), with standard errors that are cluster-robust for pair data (pairs sharing a cluster are dependent; Aronow et al. 2015; the clusters are the independent units); *** p < 0.001, ** p < 0.01, * p < 0.05, ns; not adjusted for multiple tests. All coefficients: tables/model_coefficients.csv.")
+stat_txt <- paste("Statistics: one linear regression per metric on the pairs of all replicates with a group x distance interaction (distance centred at the reference distance); the stars are the tests of its terms (level at the reference distance and rise per 10-fold distance of A = alpine, P = perialpine, L = lowland; A-L = alpine minus lowland), with standard errors that are cluster-robust for pair data (pairs sharing a cluster are dependent; Aronow et al. 2015; the clusters are the independent units); *** p < 0.001, ** p < 0.01, * p < 0.05, ns; not adjusted for multiple tests. All coefficients: tables/model_coefficients.csv.")
 caption <- paste(
-  "Distance decay of community dissimilarity in alpine and lowland soils (samples within 20 km of an alpine area are not used), the ordination of the soils and the dissimilarity between mountain ranges.",
+  paste0("Distance decay of community dissimilarity in alpine, ", if ("Perialpine" %in% CFG$groups) "perialpine (non-alpine samples within 20 km of an alpine area) " else "", "and lowland soils", if ("Perialpine" %in% CFG$groups) "" else " (samples within 20 km of an alpine area are not used)", ", "), "the ordination of the soils and the dissimilarity between mountain ranges.",
   sprintf("A, B: Bray-Curtis and Jaccard dissimilarity between pairs of samples of the same group against geographic distance (one straight line per group%s). Lines = regression, ribbons = 95%% interval, open circles = observed dissimilarity adjusted to the median differences in sequencing depth and unmapped proportion and to the most frequent pair of sequencing strategies (mean of %d bins of distance with equal numbers of pairs, pooled over the replicates)%s.",
           if (CFG$df_dist > 1) sprintf("; natural spline with %d df", CFG$df_dist) else "", CFG$n_bins, if (isTRUE(CFG$rep_dots)) sprintf("; small dots = the same bin means in each of the %d replicates", CFG$n_rep) else ""),
   sprintf("Each of %d replicates: %d samples per group (one random sample per BioProject / location cluster, at least %g m apart, cut down evenly over %g-degree latitude / longitude cells) and up to %d pairs per group (random within classes of geographic distance); the pairs of all replicates are analysed together.", CFG$n_rep, n_main, CFG$thin_m, CFG$even_cell_deg, CFG$n_pairs),
@@ -1558,7 +1576,7 @@ forest <- function(mt, tag, ttl) {
 pS3 <- forest("bray", "C", "Bray-Curtis"); pS4 <- forest("jaccard", "D", "Jaccard (rarefied)")
 s6cap <- paste("Supplementary Figure 6. The overall dissimilarity of alpine and lowland soils, crude and adjusted.",
                sprintf("A: dissimilarity of the pairs of samples of each group (all replicates and distances; violin, box = quartiles, diamond = mean; %s pairs). B: the geographic distance of the same pairs (shaded: the range common to all groups): the groups do not cover the same distances, so the crude comparison in A mixes differences in the communities with differences in where the pairs are.", format(nrow(P0), big.mark = ",")),
-               "C, D: differences between the groups (A = alpine, L = lowland) estimated by four linear regressions that add, one after the other, the differences in sequencing depth and unmapped proportion and the pair of sequencing strategies, the geographic distance (log10), and a distance slope per group (the main model of Figure 3, evaluated at the mean distance of the pairs in the common range); points = estimates, bars = 95% intervals, standard errors cluster-robust for pair data (pairs sharing a cluster are dependent; the clusters are the independent units); *** p < 0.001, ** p < 0.01, * p < 0.05, ns; not adjusted for multiple tests. A difference that shrinks towards 0 when distance is added reflects where the pairs are, not the communities.")
+               "C, D: differences between the groups (A = alpine, P = perialpine, L = lowland) estimated by four linear regressions that add, one after the other, the differences in sequencing depth and unmapped proportion and the pair of sequencing strategies, the geographic distance (log10), and a distance slope per group (the main model of Figure 3, evaluated at the mean distance of the pairs in the common range); points = estimates, bars = 95% intervals, standard errors cluster-robust for pair data (pairs sharing a cluster are dependent; the clusters are the independent units); *** p < 0.001, ** p < 0.01, * p < 0.05, ns; not adjusted for multiple tests. A difference that shrinks towards 0 when distance is added reflects where the pairs are, not the communities.")
 assemble_fig(file.path(out_folder, "figS6_overall_dissimilarity.png"), list(list(pS1, pS2), list(pS3, pS4)), get_legend(pS3 + theme(legend.position = "top")), s6cap, width = 13, height = 11.5)
 
 message("Done. Outputs in ", out_folder)

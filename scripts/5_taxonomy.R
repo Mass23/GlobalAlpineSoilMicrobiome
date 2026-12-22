@@ -1,6 +1,10 @@
 # =============================================================================
 # Script 5 - Which taxa are alpine? Taxonomy and differential abundance, alpine vs lowland
 #
+# v2026-12-21: PERIALPINE samples (non-alpine, within 20 km of an alpine polygon; from the replicates rep_XX) are a third group of the same GAMs: every OTU gets a
+#              log2 fold change alpine vs lowland (as before) AND perialpine vs lowland. Figure 5B overlays the perialpine distribution (teal outline, teal median) on the
+#              alpine one; the tables have both. The tested OTUs are still chosen by their prevalence in the alpine or the lowland samples.
+#
 # v2026-12-03: (1) the units are the 90% OTUs (otuTable_soilCurated_OTU90_nextMAPrelease, the replacement of the family / genus aggregation: no read is lost
 #              to an unassigned rank); the taxonomy of a 90% OTU is the most frequent lineage of its 97% OTUs (column OTU of the taxonomy file, weighted by
 #              SeqCount); the tree goes from the domain to the family and its tips are the 90% OTUs, named by genus (or the lowest known rank) + id.
@@ -23,6 +27,13 @@
 #           change (95% interval) of every family, aligned with the tree; filled: FDR < fdr; C the link with the ENVFIT results of script 4: the Spearman correlation of the CLR abundance of every
 #           family with the c_n_vars variables of the highest envfit r2 (tables/envfit_summary.csv of script 4, group c_group), across the alpine CLUSTERS (cluster means, so a study counts once);
 #           dots: FDR < fdr (per variable, across the families); the numbers on top are the envfit r2 of the variables. Without that file panel C is left out.
+#
+# WITH THE 90% OTUs (default, tax_rank = NULL) the MAIN FIGURE summarises the OTUs by family (fig_rank; section 4c): the fig_n_groups families with the most tested OTUs (at least
+#           fig_min_otus each) + "other families" + "no family assigned" (every tested OTU is in one row). A tree to family, share of the reads and number of tested OTUs; B ridgelines of the
+#           log2 fold changes of the OTUs of every family (points: the OTUs), the share of OTUs enriched in the alpine / lowland soils and a Wilcoxon test of the family's OTUs against all
+#           the other OTUs (CLR fold changes are relative); C the median (partial) Spearman correlation of the family's OTUs with the envfit variables. Tables: <rank>_summary_of_otus.csv,
+#           <rank>_envfit_correlation_median.csv, otu_<rank>_groups.csv. Supplementary: figS5_volcano_otus.png (all the OTUs) and the OTU-level tree pages below.
+#           (The description above, "every family", is the per-unit figure: with tax_rank = "family" it is the main figure, as before.)
 #
 # SUPPLEMENTARY FIGURE: figS5_family_tree_differential_abundance_all_pageNN_of_KK.png: ALL the tested families in taxonomic order, at most si_per_page per page (a phylum is kept on one page when
 #           it fits), same palette and axes as the main figure; tables/family_figure_pages.csv says on which page every family is.
@@ -78,9 +89,12 @@ CFG <- list(
   fig_max_families = 60,        # the figure shows at most this many families (the tables have all of them); NULL / Inf: all
   si_all_families = TRUE,       # supplementary figure(s) with ALL the tested families (in pages of si_per_page), when the main figure shows fewer
   si_per_page = 70,
+  fig_rank = "family",          # 90% OTUs: the main figure summarises the OTUs by this rank ("family", "order", "class" or "phylum")
+  fig_n_groups = 30,            # ... the groups (families) with the most tested OTUs, at most this many, with at least fig_min_otus each; the other OTUs go to "other families" / "no family assigned"
+  fig_min_otus = 10,
   fig_select = "both",          # which: "prevalence" (the most prevalent in the alpine samples), "effect" (the largest |fold change|, the significant first) or "both" (half of each)
   min_tips_label = 4,           # phyla with at least this many families in the figure get a name
-  cols = c(Alpine = "#2C5F9E", Lowland = "#7A9A7E", ns = "grey55")
+  cols = c(Alpine = "#2C5F9E", Perialpine = "#4FA3A5", Lowland = "#7A9A7E", ns = "grey55")
 )
 if (TEST_MODE) { out_folder <- paste0(out_folder, "_TEST"); CFG$lowland_reps <- 2; CFG$n_cores <- 2; CFG$k_space <- 15 }
 dir.create(file.path(out_folder, "tables"), recursive = TRUE, showWarnings = FALSE)
@@ -203,13 +217,27 @@ tax_agg <- function(tax, rank, ids, fill = CFG$tax_fill) {                      
 # WGS (16S reads of shotgun metagenomes); samples without a run are UNKNOWN. The most frequent level is the reference: curves are drawn for it, and
 # alpine is compared with lowland at the same strategy. A model whose data hold a single level leaves the term out. For pairs of samples, the
 # pair of strategies (e.g. "AMPLICON x WGS") is the fixed effect.
-strategy_of <- function(tab) {
+# The run table holds the SRA library strategies (AMPLICON, WGS, RNA-SEQ, WGA, CLONE, EST, ...). They are grouped (STRATEGY_GROUPS; the column of the
+# table keeps the raw value): AMPLICON; WGS = shotgun DNA (WGS, WGA, WCS); RNA-SEQ = metatranscriptomes; everything else and UNKNOWN = OTHER. A group with
+# fewer than STRATEGY_MIN_N samples (of the table given) joins OTHER.
+STRATEGY_GROUPS <- c(AMPLICON = "AMPLICON", WGS = "WGS", WGA = "WGS", WCS = "WGS", "RNA-SEQ" = "RNA-SEQ")
+STRATEGY_MIN_N <- 30
+strategy_of <- function(tab, quiet = FALSE) {
   if (!"strategy" %in% names(tab)) {
     message("WARNING: the sample table has no column 'strategy' (written by microbeatlas_filter_data.R): the models are NOT adjusted for the sequencing strategy")
     return(factor(rep("UNKNOWN", nrow(tab))))
   }
-  s <- toupper(trimws(as.character(tab$strategy))); s[is.na(s) | !nzchar(s) | s == "NA"] <- "UNKNOWN"
-  factor(s, levels = names(sort(table(s), decreasing = TRUE)))
+  raw <- toupper(trimws(as.character(tab$strategy))); raw[is.na(raw) | !nzchar(raw) | raw == "NA"] <- "UNKNOWN"
+  s <- unname(STRATEGY_GROUPS[raw]); s[is.na(s)] <- "OTHER"
+  small <- setdiff(names(which(table(s) < STRATEGY_MIN_N)), "OTHER"); s[s %in% small] <- "OTHER"
+  if (!quiet && length(unique(raw)) > 1) {
+    tb <- table(raw, s); grp <- sort(unique(s))
+    message("Sequencing strategy groups (raw SRA strategy -> group, samples): ", paste(vapply(grp, function(g) sprintf("%s = %s", g, paste(sprintf("%s %d", rownames(tb)[tb[, g] > 0], tb[tb[, g] > 0, g]), collapse = ", ")), ""), collapse = " | "))
+    if (length(small)) message("  groups with fewer than ", STRATEGY_MIN_N, " samples moved to OTHER: ", paste(small, collapse = ", "))
+  }
+  s <- factor(s, levels = names(sort(table(s), decreasing = TRUE)))
+  if ("AMPLICON" %in% levels(s)) s <- relevel(s, "AMPLICON")                                    # amplicon is the reference (the most frequent in MicrobeAtlas)
+  s
 }
 strategy_rhs <- function(f) if (nlevels(droplevels(factor(f))) > 1) "+ strategy" else ""
 strategy_pair <- function(a, b) { a <- as.character(a); b <- as.character(b); ifelse(a <= b, paste(a, b, sep = " x "), paste(b, a, sep = " x ")) }
@@ -221,18 +249,19 @@ strategy_table <- function(group, strategy, what = "samples") {
 raw <- read.delim(CFG$sample_file, quote = "", comment.char = "", stringsAsFactors = FALSE, check.names = FALSE, fill = FALSE)
 need <- c(CFG$id_table, CFG$biom_id, CFG$group_col, CFG$cluster_col, "Latitude", "Longitude", "alpha_total_n_reads", "unmapped_raw_counts", "total_raw_counts")
 miss <- setdiff(need, names(raw)); if (length(miss)) stop("Missing columns in ", CFG$sample_file, ": ", paste(miss, collapse = ", "))
-tab <- raw[raw[[CFG$group_col]] %in% c(CFG$alpine_value, CFG$lowland_value), ]
+tab <- raw[raw[[CFG$group_col]] %in% c(CFG$alpine_value, CFG$lowland_value, "Perialpine"), ]
 tab <- tab[is.finite(tab$Latitude) & is.finite(tab$Longitude) & is.finite(tab$alpha_total_n_reads) & tab$alpha_total_n_reads >= CFG$rare_depth, ]
 env <- read.csv(CFG$env_file, check.names = FALSE, stringsAsFactors = FALSE); env <- env[!duplicated(env[[CFG$id_env]]), ]
 mm <- match(tab[[CFG$id_table]], env[[CFG$id_env]]); tab <- tab[!is.na(mm), ]; env <- env[mm[!is.na(mm)], , drop = FALSE]
-is_alp <- tab[[CFG$group_col]] == CFG$alpine_value
+is_alp <- tab[[CFG$group_col]] == CFG$alpine_value; is_peri <- tab[[CFG$group_col]] == "Perialpine"
 rep_cols <- head(sort(grep("^rep_[0-9]+$", names(env), value = TRUE)), CFG$lowland_reps)
-alp_ix <- which(is_alp); low_ix <- sort(unique(unlist(lapply(rep_cols, function(rc) which(!is_alp & yes(env[[rc]]))))))
-message(sprintf("%d alpine samples and %d lowland samples (the union of %d replicates)", length(alp_ix), length(low_ix), length(rep_cols)))
+alp_ix <- which(is_alp); low_ix <- sort(unique(unlist(lapply(rep_cols, function(rc) which(!is_alp & !is_peri & yes(env[[rc]]))))))
+peri_ix <- sort(unique(unlist(lapply(rep_cols, function(rc) which(is_peri & yes(env[[rc]]))))))
+message(sprintf("%d alpine, %d lowland and %d perialpine samples (lowland and perialpine: the union of %d replicates)", length(alp_ix), length(low_ix), length(peri_ix), length(rep_cols)))
 if (length(alp_ix) < 50 || length(low_ix) < 50) stop("fewer than 50 alpine or lowland samples: check the replicate columns rep_XX of ", basename(CFG$env_file))
 
 message("Reading the BIOM: ", CFG$biom_file)
-biom <- rbiom::read_biom(CFG$biom_file); ids <- intersect(tab[[CFG$biom_id]][c(alp_ix, low_ix)], biom$samples); biom <- biom[ids]
+biom <- rbiom::read_biom(CFG$biom_file); ids <- intersect(tab[[CFG$biom_id]][c(alp_ix, low_ix, peri_ix)], biom$samples); biom <- biom[ids]
 X <- to_sparse(biom$counts); X <- X[rownames(X) != "Unmapped", , drop = FALSE]; rm(biom); invisible(gc())
 col_of <- match(tab[[CFG$biom_id]], colnames(X))
 if (is.null(CFG$taxonomy_file) || !file.exists(CFG$taxonomy_file)) stop("this script needs the taxonomy file (taxonomy_file): ", CFG$taxonomy_file)
@@ -245,7 +274,9 @@ if (!is.null(CFG$tax_exclude) && nzchar(CFG$tax_exclude)) {
   X <- X[!ex, , drop = FALSE]
 }
 tot <- Matrix::colSums(X); good <- !is.na(col_of) & tot[pmax(col_of, 1)] >= CFG$rare_depth
-alp_ix <- alp_ix[good[alp_ix]]; low_ix <- low_ix[good[low_ix]]; sel_ix <- c(alp_ix, low_ix)
+alp_ix <- alp_ix[good[alp_ix]]; low_ix <- low_ix[good[low_ix]]; peri_ix <- peri_ix[good[peri_ix]]
+has_peri <- length(peri_ix) >= 50; if (!has_peri) { if (length(peri_ix)) message("fewer than 50 perialpine samples: no perialpine group"); peri_ix <- integer(0) }
+sel_ix <- c(alp_ix, low_ix, peri_ix); grp_sel <- rep(c("Alpine", "Lowland", "Perialpine"), c(length(alp_ix), length(low_ix), length(peri_ix)))
 otu_mode <- is.null(CFG$tax_rank)
 if (otu_mode) {                                                                                       # the units are the OTUs themselves (an OTU without taxonomy is kept, without lineage)
   oid <- rownames(X); Rm <- tax$ranks[match(oid, tax$ids), , drop = FALSE]
@@ -257,8 +288,8 @@ if (otu_mode) {                                                                 
 ag <- tax_agg(tax, CFG$tax_rank, rownames(X)); mass <- Matrix::rowSums(X)
 message(sprintf("Aggregated to %s: %d taxa from %d OTUs; %.1f%% of the reads have a %s, %.1f%% are in 'unclassified' taxa", CFG$tax_rank, ag$n_taxa, sum(ag$assigned), 100 * sum(mass[ag$assigned & !ag$filled]) / sum(mass), CFG$tax_rank, 100 * sum(mass[ag$filled]) / sum(mass))) }
 Cfam <- ag$Agg %*% X[, col_of[sel_ix], drop = FALSE]; rm(X)                                              # families x samples: counts
-is_a <- seq_along(sel_ix) <= length(alp_ix)
-prev_alp <- Matrix::rowMeans(Cfam[, is_a, drop = FALSE] > 0); prev_low <- Matrix::rowMeans(Cfam[, !is_a, drop = FALSE] > 0)
+is_a <- grp_sel == "Alpine"
+prev_alp <- Matrix::rowMeans(Cfam[, is_a, drop = FALSE] > 0); prev_low <- Matrix::rowMeans(Cfam[, grp_sel == "Lowland", drop = FALSE] > 0)
 keep <- prev_alp >= CFG$min_prev | prev_low >= CFG$min_prev
 message(sprintf("%d of %d %s are present in at least %.0f%% of the alpine or of the lowland samples (tested)", sum(keep), nrow(Cfam), UNIT_PL, 100 * CFG$min_prev))
 if (sum(keep) < 5) stop("fewer than 5 taxa pass min_prev")
@@ -272,14 +303,15 @@ disp <- !grepl("unclassified", rownames(clr), fixed = TRUE)                     
 
 ## ---- 2. The samples of the models and the GAM of every family ----------------------------------------------------------------------------------
 strat_tab <- strategy_of(tab); cl_all <- cluster_ids(tab); cap_pick <- function(ix) unlist(lapply(split(ix, cl_all[ix]), function(i) if (length(i) > CFG$max_per_cluster) sample(i, CFG$max_per_cluster) else i), use.names = FALSE)
-fit_ix <- c(cap_pick(alp_ix), cap_pick(low_ix)); pos <- match(fit_ix, sel_ix)
+fit_ix <- c(cap_pick(alp_ix), cap_pick(low_ix), if (has_peri) cap_pick(peri_ix)); pos <- match(fit_ix, sel_ix)
 us <- tab$unmapped_raw_counts[fit_ix] / tab$total_raw_counts[fit_ix]; us[!is.finite(us)] <- median(us[is.finite(us)]); us <- pmin(pmax(us, 0), 1)
-dat <- data.frame(group = factor(ifelse(is_alp[fit_ix], "Alpine", "Lowland"), levels = c("Lowland", "Alpine")), log10_reads = log10(tab$alpha_total_n_reads[fit_ix]), unmapped_share = us,
+dat <- data.frame(group = droplevels(factor(ifelse(is_alp[fit_ix], "Alpine", ifelse(is_peri[fit_ix], "Perialpine", "Lowland")), levels = c("Lowland", "Perialpine", "Alpine"))), log10_reads = log10(tab$alpha_total_n_reads[fit_ix]), unmapped_share = us,
                   lat = tab$Latitude[fit_ix], lon = tab$Longitude[fit_ix], cluster = factor(cl_all[fit_ix]), strategy = droplevels(strat_tab[fit_ix]))
 strategy_table(dat$group, dat$strategy, "samples of the models")
-da_samples <- data.frame(group = c("Alpine", "Lowland"), samples = as.integer(table(dat$group)[c("Alpine", "Lowland")]), clusters = tapply(as.character(dat$cluster), dat$group, function(z) length(unique(z)))[c("Alpine", "Lowland")])
+da_samples <- data.frame(group = c("Alpine", "Lowland", "Perialpine"), samples = as.integer(table(dat$group)[c("Alpine", "Lowland", "Perialpine")]), clusters = as.integer(tapply(as.character(dat$cluster), dat$group, function(z) length(unique(z)))[c("Alpine", "Lowland", "Perialpine")]))
+da_samples$samples[is.na(da_samples$samples)] <- 0
 write.csv(da_samples, out_t("da_samples.csv"), row.names = FALSE)
-message(sprintf("Models: %d alpine samples (%d clusters) and %d lowland samples (%d clusters), at most %d per cluster", da_samples$samples[1], da_samples$clusters[1], da_samples$samples[2], da_samples$clusters[2], CFG$max_per_cluster))
+message(sprintf("Models: %d alpine samples (%d clusters), %d lowland samples (%d clusters) and %d perialpine samples (%s clusters), at most %d per cluster", da_samples$samples[1], da_samples$clusters[1], da_samples$samples[2], da_samples$clusters[2], da_samples$samples[3], da_samples$clusters[3], CFG$max_per_cluster))
 k_sp <- max(5, min(CFG$k_space, nrow(unique(dat[, c("lat", "lon")])) - 2))
 terms <- c("group", if (nlevels(dat$strategy) > 1) "strategy", "s(log10_reads, k = 4)", if (sd(dat$unmapped_share) > 1e-6) "s(unmapped_share, k = 4)", sprintf("s(lat, lon, bs = \"sos\", k = %d)", k_sp), if (nlevels(dat$cluster) > 1) "s(cluster, bs = \"re\")")
 form <- as.formula(paste("y ~", paste(terms, collapse = " + "))); message("Model: ", deparse(form, width.cutoff = 200))
@@ -287,12 +319,14 @@ fit_one <- function(f) {
   d <- dat; d$y <- clr[f, pos]
   m <- tryCatch(mgcv::bam(form, data = d, method = "fREML", discrete = TRUE, nthreads = 1), error = function(e) NULL)
   if (is.null(m)) return(NULL); pt <- summary(m)$p.table; if (!"groupAlpine" %in% rownames(pt)) return(NULL)
-  data.frame(family = f, lfc = pt["groupAlpine", 1], se = pt["groupAlpine", 2], p = pt["groupAlpine", 4], stringsAsFactors = FALSE)
+  hp <- "groupPerialpine" %in% rownames(pt)
+  data.frame(family = f, lfc = pt["groupAlpine", 1], se = pt["groupAlpine", 2], p = pt["groupAlpine", 4],
+             lfc_peri = if (hp) pt["groupPerialpine", 1] else NA_real_, se_peri = if (hp) pt["groupPerialpine", 2] else NA_real_, p_peri = if (hp) pt["groupPerialpine", 4] else NA_real_, stringsAsFactors = FALSE)
 }
 todo <- rownames(clr)[disp]; message(sprintf("Fitting %d GAMs (%d cores) ...", length(todo), CFG$n_cores)); t0 <- Sys.time()
 res <- bind_rows(parallel::mclapply(todo, fit_one, mc.cores = CFG$n_cores))
 message(sprintf("  done in %.1f min; %d of %d fits succeeded", as.numeric(difftime(Sys.time(), t0, units = "mins")), nrow(res), length(todo)))
-res$lo <- res$lfc - 1.96 * res$se; res$hi <- res$lfc + 1.96 * res$se; res$fdr <- p.adjust(res$p, "BH")
+res$lo <- res$lfc - 1.96 * res$se; res$hi <- res$lfc + 1.96 * res$se; res$fdr <- p.adjust(res$p, "BH"); res$fdr_peri <- p.adjust(res$p_peri, "BH")
 
 ## ---- 3. The taxonomy of the families and the tables ---------------------------------------------------------------------------------------------
 rk_names <- c("domain", "phylum", "class", "order", "family"); rkc <- paste0("r_", rk_names)                       # (r_ columns: "family" is also the name of the label column)
@@ -310,11 +344,14 @@ if (nrow(fam) > X_fig) {
   idx <- switch(CFG$fig_select, prevalence = by_prev[seq_len(X_fig)], effect = by_eff[seq_len(X_fig)], both = head(unique(c(rbind(by_prev[seq_len(ceiling(X_fig / 2))], by_eff[seq_len(ceiling(X_fig / 2))]), by_eff, by_prev)), X_fig), stop("fig_select must be prevalence, effect or both"))
   fam$shown_in_figure <- seq_len(nrow(fam)) %in% idx
 } else fam$shown_in_figure <- TRUE
-message(sprintf("Figure: %d of the %d tested %s are shown (%s)", sum(fam$shown_in_figure), nrow(fam), UNIT_PL, if (all(fam$shown_in_figure)) "all" else switch(CFG$fig_select, prevalence = "the most prevalent in the alpine samples", effect = "the largest fold changes, the significant first", both = "half the most prevalent in the alpine samples, half the largest fold changes")))
-write.csv(setNames(fam[, c("family", rkc[seq_len(4 + otu_mode)], "name", "prevalence_alpine", "prevalence_lowland", "lfc", "se", "lo", "hi", "p", "fdr", "shown_in_figure")], c(if (otu_mode) "otu" else "taxon", rk_names[seq_len(4 + otu_mode)], if (otu_mode) "name" else "family", "prevalence_alpine", "prevalence_lowland", "log2_fold_change_alpine_minus_lowland", "se", "ci_lo", "ci_hi", "p", "fdr", "shown_in_figure")), out_t("family_differential_abundance.csv"), row.names = FALSE)
+if (otu_mode) fam$shown_in_figure <- FALSE                                                               # OTUs: the main figure is the summary by family (section 4c); every OTU is in the supplementary pages
+if (!otu_mode) message(sprintf("Figure: %d of the %d tested %s are shown (%s)", sum(fam$shown_in_figure), nrow(fam), UNIT_PL, if (all(fam$shown_in_figure)) "all" else switch(CFG$fig_select, prevalence = "the most prevalent in the alpine samples", effect = "the largest fold changes, the significant first", both = "half the most prevalent in the alpine samples, half the largest fold changes")))
+write.csv(setNames(fam[, c("family", rkc[seq_len(4 + otu_mode)], "name", "prevalence_alpine", "prevalence_lowland", "lfc", "se", "lo", "hi", "p", "fdr", "lfc_peri", "se_peri", "p_peri", "fdr_peri", "shown_in_figure")], c(if (otu_mode) "otu" else "taxon", rk_names[seq_len(4 + otu_mode)], if (otu_mode) "name" else "family", "prevalence_alpine", "prevalence_lowland", "log2_fold_change_alpine_minus_lowland", "se", "ci_lo", "ci_hi", "p", "fdr", "shown_in_figure")), out_t("family_differential_abundance.csv"), row.names = FALSE)
 write.csv(data.frame(family = rownames(Cfam), prevalence_alpine = as.numeric(prev_alp), prevalence_lowland = as.numeric(prev_low)), out_t("family_prevalence.csv"), row.names = FALSE)
 up <- fam[fam$sig & fam$lfc > 0, ]; dn <- fam[fam$sig & fam$lfc < 0, ]
 message(sprintf("%d %s tested; FDR < %.2f: %d enriched in the alpine soils, %d enriched in the lowland soils", nrow(fam), UNIT_PL, CFG$fdr, nrow(up), nrow(dn)))
+if (has_peri) message(sprintf("  perialpine vs lowland: %d enriched in the perialpine soils, %d in the lowland soils; correlation of the two fold changes over the %s: %.2f", sum(fam$fdr_peri < CFG$fdr & fam$lfc_peri > 0, na.rm = TRUE),
+                              sum(fam$fdr_peri < CFG$fdr & fam$lfc_peri < 0, na.rm = TRUE), UNIT_PL, cor(fam$lfc, fam$lfc_peri, use = "complete.obs")))
 top5 <- function(d, dec) paste(sprintf("%s %+.2f", head(d$name[order(if (dec) -d$lfc else d$lfc)], 5), head(sort(d$lfc, decreasing = dec), 5)), collapse = ", ")
 if (nrow(up)) message("  most alpine: ", top5(up, TRUE)); if (nrow(dn)) message("  most lowland: ", top5(dn, FALSE))
 
@@ -391,7 +428,7 @@ draw_fig <- function(fam, file, cap_head, cap_sel, rds = NULL) {
   pT <- pT + hdr(if (otu_mode) paste0("Taxonomy (domain to family; tips: ", UNIT_PL, ")") else "Taxonomy (domain to family)"); pP <- pP + hdr("Prevalence"); pB <- pB + hdr("Differential abundance"); if (!is.null(pC)) pC <- pC + hdr("Link with envfit")
   cap <- paste(cap_head, "Taxonomy and differential abundance of the", if (otu_mode) UNIT_PL else paste(CFG$tax_rank, "level"), "alpine vs lowland soils. A: taxonomic tree", paste0("(domain, phylum, class, order, family", if (otu_mode) paste0(", with the ", UNIT_PL, " as tips, named by genus, or the lowest known rank, and id; lineage = the most frequent lineage of their 97% OTUs") else "", "; branches and phylum blocks coloured by phylum)"), "of", cap_sel, "present in at least", sprintf("%.0f%%", 100 * CFG$min_prev),
                "of the alpine or of the lowland samples, with the prevalence of every family in all alpine samples (bars) and in the lowland samples (diamonds); chloroplast, mitochondria and eukaryote", if (otu_mode) UNIT_PL else "OTUs", "removed.",
-               "B: log2 fold change of the centred log-ratio (CLR) abundance, alpine minus lowland, with its 95% interval, from one GAM per family (mgcv::bam) with the covariates sequencing strategy (AMPLICON / WGS; fixed effect), log10 sequencing depth and the share of unmapped reads (smooths), latitude and longitude (spherical spline) and a random effect of the cluster (study / place), on at most", CFG$max_per_cluster,
+               "B: log2 fold change of the centred log-ratio (CLR) abundance, alpine minus lowland, with its 95% interval, from one GAM per family (mgcv::bam) with the covariates sequencing strategy (amplicon, shotgun DNA, RNA-seq, other; fixed effect), log10 sequencing depth and the share of unmapped reads (smooths), latitude and longitude (spherical spline) and a random effect of the cluster (study / place), on at most", CFG$max_per_cluster,
                "samples per cluster; blue: enriched in the alpine soils, green: in the lowland soils (filled: FDR <", paste0(CFG$fdr, "; Benjamini-Hochberg across the families), grey: not significant. CLR values are relative to the geometric mean of the community: a fold change is relative, not absolute."),
                if (!is.null(pC)) paste("C: link with the envfit results of script 4:", if (any(cor_long$strategy_partialled)) "partial Spearman correlation (the majority sequencing strategy of every cluster partialled out)" else "Spearman correlation", " between the CLR abundance of every family and each of the", length(vars_c), "variables with the highest envfit r2 (", CFG$c_group, "; numbers on top: that r2), across alpine clusters (cluster means); red: the family is more abundant where the variable is high; dots: FDR <", paste0(CFG$fdr, " per variable across the families. The envfit r2 comes from the ordination of the whole composition; the correlations show which families carry it.")) else "")
   if (otu_mode) { cap <- gsub("(domain, phylum, class, order, family", "(domain, phylum, class, order, @F@", cap, fixed = TRUE); cap <- gsub("tables/family_", "tables/@F@_", cap, fixed = TRUE)   # the words that stay
@@ -412,7 +449,188 @@ draw_fig <- function(fam, file, cap_head, cap_sel, rds = NULL) {
 }
 cap_main <- if (sum(fam_all$shown_in_figure) < n_tested) sprintf("%d of the %d %s tested (%s; all of them in tables/family_differential_abundance.csv and in the supplementary figure), the tested %s being those", sum(fam_all$shown_in_figure), n_tested, UNIT_PL,
                       switch(CFG$fig_select, prevalence = "the most prevalent in the alpine samples", effect = "the largest fold changes, the significant first", both = "half the most prevalent in the alpine samples and half the largest fold changes, the significant first"), UNIT_PL) else paste("the", UNIT_PL)
-draw_fig(fam_all[fam_all$shown_in_figure, ], "fig5_family_tree_differential_abundance.png", "Figure 5.", cap_main, rds = file.path(out_folder, "fig5_panels.rds"))
+if (!otu_mode) draw_fig(fam_all[fam_all$shown_in_figure, ], "fig5_family_tree_differential_abundance.png", "Figure 5.", cap_main, rds = file.path(out_folder, "fig5_panels.rds"))
+## ---- 4c. Main figure with the 90% OTUs: a summary by family (fig_rank) ---------------------------------------------------------------------------
+# With thousands of OTUs, the main figure shows the fig_n_groups families (fig_rank) with the most tested OTUs (at least fig_min_otus each), in
+# taxonomic order, plus a row "other families" (all the other OTUs with a family) and a row "no family assigned": every tested OTU is in one row.
+# A: tree (domain to family) with the share of the reads of the analysed samples and the number of tested OTUs of every family; B: ridgelines of the
+# log2 fold changes of the OTUs of every family (points: the OTUs; blue / green: FDR < fdr), with the share of the OTUs enriched in the alpine / in the
+# lowland soils, and a Wilcoxon test of the OTUs of the family against all the other tested OTUs (CLR values are relative: the comparison is with the other
+# OTUs, not with 0); C: the median partial Spearman correlation of the OTUs of the family with the envfit variables (dot: at least half of the OTUs
+# significant in the direction of the median). The OTU-level figure (tree with all the OTUs) moves to the supplementary pages.
+grp_fig <- NULL
+if (otu_mode) {
+  rk_i <- match(CFG$fig_rank, rk_names); if (is.na(rk_i) || rk_i < 2) stop("fig_rank must be one of ", paste(rk_names[-1], collapse = ", "))
+  RANK_PL <- c(phylum = "phyla", class = "classes", order = "orders", family = "families")[[CFG$fig_rank]]
+  OTHER_LAB <- paste("other", RANK_PL); NONE_LAB <- paste("no", CFG$fig_rank, "assigned")
+  mass_u <- Matrix::rowSums(Cfam); fam_all$read_share <- as.numeric(mass_u[fam_all$family]) / sum(mass_u)          # share of all the reads of the analysed samples
+  has <- nzchar(fam_all[[rkc[rk_i]]]); lin <- do.call(paste, c(lapply(rkc[seq_len(rk_i)], function(k) fam_all[[k]]), sep = "|"))
+  n_g <- table(lin[has]); top <- head(names(sort(n_g[n_g >= CFG$fig_min_otus], decreasing = TRUE)), CFG$fig_n_groups)
+  fam_all$fig_group <- ifelse(lin %in% top, lin, ifelse(has, OTHER_LAB, NONE_LAB))
+  message(sprintf("Main figure: %d %s with at least %d tested OTUs (of %d %s with a tested OTU) = %.0f%% of the tested OTUs and %.1f%% of the reads; %s: %d OTUs; %s: %d OTUs",
+                  length(top), RANK_PL, CFG$fig_min_otus, length(n_g), RANK_PL, 100 * mean(lin %in% top), 100 * sum(fam_all$read_share[lin %in% top]), OTHER_LAB, sum(fam_all$fig_group == OTHER_LAB), NONE_LAB, sum(fam_all$fig_group == NONE_LAB)))
+  gsum <- fam_all %>% group_by(fig_group) %>% summarise(n_otu = n(), read_share = sum(read_share), median_lfc = median(lfc), share_up = mean(sig & lfc > 0), share_down = mean(sig & lfc < 0),
+                                                        median_lfc_peri = median(lfc_peri, na.rm = TRUE), share_up_peri = mean(fdr_peri < CFG$fdr & lfc_peri > 0, na.rm = TRUE), share_down_peri = mean(fdr_peri < CFG$fdr & lfc_peri < 0, na.rm = TRUE), .groups = "drop")
+  gsum$p <- vapply(gsum$fig_group, function(g) { i <- fam_all$fig_group == g; if (sum(i) < 3 || sum(!i) < 3) NA_real_ else suppressWarnings(wilcox.test(fam_all$lfc[i], fam_all$lfc[!i])$p.value) }, 1)
+  gsum$fdr <- p.adjust(gsum$p, "BH")
+  first_row <- match(gsum$fig_group, fam_all$fig_group)
+  for (k in seq_len(rk_i)) gsum[[rkc[k]]] <- ifelse(gsum$fig_group %in% c(OTHER_LAB, NONE_LAB), "", fam_all[[rkc[k]]][first_row])
+  gsum$label <- ifelse(gsum$fig_group %in% c(OTHER_LAB, NONE_LAB), gsum$fig_group, gsum[[rkc[rk_i]]])
+  gsum$extra <- match(gsum$fig_group, c(OTHER_LAB, NONE_LAB)); gsum$extra[is.na(gsum$extra)] <- 0
+  gsum <- gsum[do.call(order, c(list(gsum$extra), lapply(rkc[seq_len(rk_i)], function(k) gsum[[k]]))), ]
+  write.csv(data.frame(rank = CFG$fig_rank, group = gsum$label, lineage = ifelse(gsum$extra > 0, "", gsum$fig_group), n_otus_tested = gsum$n_otu, read_share = gsum$read_share, median_log2fc = gsum$median_lfc,
+                       share_otus_alpine_enriched = gsum$share_up, share_otus_lowland_enriched = gsum$share_down,
+                       median_log2fc_perialpine = gsum$median_lfc_peri, share_otus_perialpine_enriched = gsum$share_up_peri, share_otus_lowland_enriched_vs_perialpine = gsum$share_down_peri, wilcoxon_p_vs_other_otus = gsum$p, fdr = gsum$fdr),
+            out_t(sprintf("%s_summary_of_otus.csv", CFG$fig_rank)), row.names = FALSE)
+  write.csv(data.frame(otu = fam_all$family, figure_group = ifelse(fam_all$fig_group %in% c(OTHER_LAB, NONE_LAB), fam_all$fig_group, fam_all[[rkc[rk_i]]])), out_t(sprintf("otu_%s_groups.csv", CFG$fig_rank)), row.names = FALSE)
+  gsum$y <- nrow(gsum):1; n <- nrow(gsum)
+  fam_all$y <- gsum$y[match(fam_all$fig_group, gsum$fig_group)]
+  fam_all$dir <- ifelse(!fam_all$sig, "ns", ifelse(fam_all$lfc > 0, "Alpine", "Lowland"))
+  tg <- gsum[gsum$extra == 0, ]                                                                     # the families in the tree
+  gsum$phy <- ifelse(gsum$extra > 0, "(other)", ifelse(nzchar(gsum$r_phylum), gsum$r_phylum, "(no phylum)"))
+  pal_g <- c(pal[intersect(names(pal), unique(gsum$phy))], `(other)` = "grey60")
+
+  top_pad <- if (!is.null(cor_long)) 7 else 2
+  ylim_ <- scale_y_continuous(limits = c(0.5, n + top_pad + 0.5), expand = c(0, 0)); no_y <- theme(axis.text.y = element_blank(), axis.ticks.y = element_blank(), panel.grid.major.y = element_blank())
+  pm <- theme(plot.margin = margin(6, 4, 6, 4), panel.grid.minor = element_blank())
+  bands <- data.frame(ymin = gsum$y - 0.5, ymax = gsum$y + 0.5, band = gsum$phy)                  # a grey band on every second phylum
+  ph_runs <- rle(gsum$phy); band_on <- rep(rep(c(TRUE, FALSE), length.out = length(ph_runs$lengths)), ph_runs$lengths)
+  band_layer <- geom_rect(data = bands[band_on, ], aes(xmin = -Inf, xmax = Inf, ymin = ymin, ymax = ymax), inherit.aes = FALSE, fill = "grey94")
+  sep_y <- if (any(gsum$extra > 0)) max(gsum$y[gsum$extra > 0]) + 0.5 else NULL                     # line above "other families" / "no family assigned"
+  sep_layer <- if (!is.null(sep_y)) geom_hline(yintercept = sep_y, colour = "grey40", linewidth = 0.3) else NULL
+
+  # A: CIRCULAR tree of ALL the tested OTUs: domain > phylum > class > order > family > OTU (tips), branches coloured by phylum; two rings: the log2 fold change of
+  # every OTU vs lowland (inner: alpine, outer: perialpine; faded when FDR >= fdr); an outer band per phylum; the families of panel B are named around the circle
+  ct <- fam_all
+  for (k in 1:5) { pk <- ct[[rkc[k]]]; ct[[paste0("p", k)]] <- ifelse(nzchar(pk), pk, paste0("(no ", rk_names[k], ")")) }
+  for (k in 1:5) ct[[paste0("k", k)]] <- do.call(paste, c(lapply(seq_len(k), function(j) ct[[paste0("p", j)]]), sep = "|"))
+  ct <- ct[order(ct$k5, ct$name), ]; NT <- nrow(ct); ct$ty <- seq_len(NT); ct$phy <- ct$p2
+  child <- data.frame(y = ct$ty, parent = ct$k5, phy = ct$phy, stringsAsFactors = FALSE); vseg <- list(); hseg <- list()
+  for (d in 5:1) {
+    nd <- child %>% group_by(parent) %>% summarise(ymin = min(y), ymax = max(y), yn = mean(y), phy = first(phy), .groups = "drop")
+    vseg[[d]] <- data.frame(x = d, ymin = nd$ymin, ymax = nd$ymax, phy = nd$phy); hseg[[d]] <- data.frame(x = d, xend = d + 1, y = child$y, phy = child$phy)
+    if (d > 1) child <- data.frame(y = nd$yn, parent = ct[[paste0("k", d - 1)]][match(nd$parent, ct[[paste0("k", d)]])], phy = nd$phy, stringsAsFactors = FALSE) else root <- nd
+  }
+  vseg <- bind_rows(vseg); hseg <- bind_rows(hseg)
+  hseg0 <- data.frame(x = 0.3, xend = 1, y = root$yn); vseg0 <- if (nrow(root) > 1) data.frame(x = 0.3, ymin = min(root$yn), ymax = max(root$yn)) else NULL
+  ph_n <- sort(table(ct$phy), decreasing = TRUE); ph_show <- names(ph_n)[seq_len(min(10, length(ph_n)))]
+  pal_ct <- setNames(rep("grey60", length(ph_n)), names(ph_n)); kk <- intersect(names(pal), names(pal_ct)); pal_ct[kk] <- pal[kk]
+  ph_band <- ct %>% group_by(phy) %>% summarise(ymin = min(ty) - 0.5, ymax = max(ty) + 0.5, .groups = "drop")
+  lim_fc <- max(1, unname(quantile(abs(c(ct$lfc, ct$lfc_peri)), 0.98, na.rm = TRUE)))
+  ring <- data.frame(y = ct$ty, a = ct$lfc, sa = ct$sig, p = ct$lfc_peri, sp = is.finite(ct$fdr_peri) & ct$fdr_peri < CFG$fdr)
+  YT <- NT * 1.04                                                                       # a small gap at the top of the circle for the ring names
+  lab_f <- ct[ct$fig_group %in% top, ] %>% group_by(fig_group) %>% summarise(y = mean(ty), lab = first(.data[[rkc[rk_i]]]), .groups = "drop")
+  lab_f$ang <- 90 - 360 * (lab_f$y - 0.5) / YT; lab_f$hj <- ifelse(lab_f$ang < -90, 1, 0); lab_f$ang <- ifelse(lab_f$ang < -90, lab_f$ang + 180, lab_f$ang)
+  r_a <- 6.5; r_p <- 7.1; r_b <- 7.55; r_l <- 7.9
+  pT <- ggplot() +
+    geom_segment(data = vseg, aes(x = x, xend = x, y = ymin, yend = ymax, colour = phy), linewidth = 0.25) +
+    geom_segment(data = hseg, aes(x = x, xend = xend, y = y, yend = y, colour = phy), linewidth = ifelse(hseg$x == 5, 0.08, 0.25)) +
+    geom_segment(data = hseg0, aes(x = x, xend = xend, y = y, yend = y), colour = "grey40", linewidth = 0.3) +
+    (if (!is.null(vseg0)) geom_segment(data = vseg0, aes(x = x, xend = x, y = ymin, yend = ymax), colour = "grey40", linewidth = 0.3) else NULL) +
+    geom_tile(data = ring, aes(x = r_a, y = y, fill = a, alpha = sa), width = 0.5, height = 1) +
+    (if (has_peri) geom_tile(data = ring[is.finite(ring$p), ], aes(x = r_p, y = y, fill = p, alpha = sp), width = 0.5, height = 1) else NULL) +
+    geom_rect(data = ph_band, aes(xmin = r_b - 0.12, xmax = r_b + 0.12, ymin = ymin, ymax = ymax), fill = unname(pal_ct[ph_band$phy]), colour = NA) +
+    geom_text(data = lab_f, aes(x = r_l, y = y, label = lab, angle = ang, hjust = hj), size = 2.3) +
+    annotate("text", x = r_a, y = NT + 0.02 * NT, label = "A", size = 2.6, fontface = "bold") +
+    (if (has_peri) annotate("text", x = r_p, y = NT + 0.02 * NT, label = "P", size = 2.6, fontface = "bold") else NULL) +
+    scale_colour_manual(values = pal_ct, breaks = ph_show, name = "Phylum", guide = guide_legend(override.aes = list(linewidth = 2), ncol = 2)) +
+    scale_fill_gradient2(low = CFG$cols[["Lowland"]], mid = "white", high = CFG$cols[["Alpine"]], midpoint = 0, limits = c(-lim_fc, lim_fc), oob = scales::squish,
+                         name = "log2 fold change vs lowland", guide = guide_colourbar(barwidth = 9, barheight = 0.6, title.position = "top", direction = "horizontal")) +
+    scale_alpha_manual(values = c(`TRUE` = 1, `FALSE` = 0.3), guide = "none") +
+    scale_y_continuous(limits = c(0.5, YT + 0.5), expand = c(0, 0)) + scale_x_continuous(limits = c(-0.6, 10.2), expand = c(0, 0)) +
+    coord_polar(theta = "y", clip = "off") + theme_void(base_size = 10) +
+    theme(legend.position = "bottom", legend.box = "horizontal", legend.title = element_text(size = 9), legend.text = element_text(size = 8), plot.margin = margin(18, 6, 6, 6))
+  message(sprintf("Figure 5A: circular tree of the %d tested OTUs; the %d families of panel B are named", NT, nrow(lab_f)))
+
+  gsum$lab_full <- sprintf("%s (%d)", gsum$label, gsum$n_otu)                                        # the row names of B: the family and its number of tested OTUs
+  # B: ridgelines of the log2 fold changes of the OTUs
+  xr <- range(fam_all$lfc, na.rm = TRUE); xw <- diff(xr); bw <- stats::bw.nrd0(fam_all$lfc)
+  ridge <- bind_rows(lapply(seq_len(n), function(i) { v <- fam_all$lfc[fam_all$fig_group == gsum$fig_group[i]]
+    d <- stats::density(v, bw = bw, from = xr[1], to = xr[2], n = 256); h <- 0.88 * d$y / max(d$y)
+    data.frame(y0 = gsum$y[i] - 0.42, x = d$x, top = gsum$y[i] - 0.42 + h, phy = gsum$phy[i]) }))
+  ridge_p <- if (has_peri) bind_rows(lapply(seq_len(n), function(i) { v <- fam_all$lfc_peri[fam_all$fig_group == gsum$fig_group[i]]; v <- v[is.finite(v)]; if (length(v) < 2) return(NULL)
+    d <- stats::density(v, bw = bw, from = xr[1], to = xr[2], n = 256); data.frame(y0 = gsum$y[i] - 0.42, x = d$x, top = gsum$y[i] - 0.42 + 0.88 * d$y / max(d$y)) })) else NULL   # perialpine vs lowland, outline only
+  set.seed(5); fam_all$yj <- fam_all$y - 0.42 + runif(nrow(fam_all), 0.03, 0.22)
+  lab_x <- xr[2] + 0.04 * xw
+  gsum$txt_up <- sprintf("%.0f%%", 100 * gsum$share_up); gsum$txt_dn <- sprintf("%.0f%%", 100 * gsum$share_down)
+  gsum$star <- ifelse(is.finite(gsum$fdr) & gsum$fdr < CFG$fdr, ifelse(gsum$median_lfc > median(fam_all$lfc), "+", "-"), "")
+  pB <- ggplot() + band_layer + sep_layer +
+    geom_ribbon(data = ridge, aes(x = x, ymin = y0, ymax = top, group = y0, fill = phy), alpha = 0.45, colour = "grey25", linewidth = 0.25) +
+    geom_vline(xintercept = 0, colour = "grey30", linetype = "dashed", linewidth = 0.4) +
+    geom_vline(xintercept = median(fam_all$lfc), colour = "grey30", linetype = "dotted", linewidth = 0.4) +
+    geom_point(data = fam_all[fam_all$dir == "ns", ], aes(lfc, yj), colour = CFG$cols[["ns"]], size = 0.35, alpha = 0.5) +
+    geom_point(data = fam_all[fam_all$dir != "ns", ], aes(lfc, yj, colour = dir), size = 0.45, alpha = 0.8) +
+    (if (!is.null(ridge_p) && nrow(ridge_p)) geom_line(data = ridge_p, aes(x = x, y = top, group = y0), colour = CFG$cols[["Perialpine"]], linewidth = 0.45, linetype = "22") else NULL) +
+    (if (has_peri) geom_segment(data = gsum[is.finite(gsum$median_lfc_peri), ], aes(x = median_lfc_peri, xend = median_lfc_peri, y = y - 0.42, yend = y + 0.30), colour = CFG$cols[["Perialpine"]], linewidth = 0.6) else NULL) +
+    geom_segment(data = gsum, aes(x = median_lfc, xend = median_lfc, y = y - 0.42, yend = y + 0.46), colour = "black", linewidth = 0.6) +
+    geom_text(data = gsum, aes(lab_x, y, label = txt_up), colour = CFG$cols[["Alpine"]], hjust = 0, size = 2.7, fontface = "bold") +
+    geom_text(data = gsum, aes(lab_x + 0.11 * xw, y, label = txt_dn), colour = CFG$cols[["Lowland"]], hjust = 0, size = 2.7, fontface = "bold") +
+    geom_text(data = gsum, aes(lab_x + 0.22 * xw, y, label = star), hjust = 0, size = 3.4, fontface = "bold") +
+    annotate("text", x = lab_x, y = n + 1.0, label = "alpine", colour = CFG$cols[["Alpine"]], hjust = 0, size = 2.6, fontface = "bold") +
+    annotate("text", x = lab_x + 0.11 * xw, y = n + 1.0, label = "lowland", colour = CFG$cols[["Lowland"]], hjust = 0, size = 2.6, fontface = "bold") +
+    scale_fill_manual(values = pal_g, guide = "none") + scale_colour_manual(values = CFG$cols[c("Alpine", "Lowland")], guide = "none") +
+    scale_x_continuous(limits = c(xr[1], xr[2] + 0.3 * xw), expand = c(0.01, 0), breaks = scales::breaks_pretty(5)) +
+    scale_y_continuous(limits = c(0.5, n + top_pad + 0.5), expand = c(0, 0), breaks = gsum$y, labels = gsum$lab_full) +
+    labs(x = if (has_peri) "log2 fold change in CLR abundance of the OTUs\nalpine - lowland: filled, black bar = median; perialpine - lowland: teal\n(dashed: 0; dotted: median of all OTUs)" else "log2 fold change in CLR abundance of the OTUs\n(alpine - lowland; black bar: median; dashed: 0; dotted: median of all OTUs)", y = NULL) + theme_fig + pm + theme(plot.margin = margin(6, 4, 6, 8), axis.text.y = element_text(size = 8.5), axis.ticks.y = element_blank(), panel.grid.major.y = element_blank())
+
+  # C: median partial correlation of the OTUs of every family with the envfit variables
+  pC <- NULL
+  if (!is.null(cor_long)) {
+    cg <- cor_long %>% mutate(fig_group = fam_all$fig_group[match(family, fam_all$family)]) %>% filter(!is.na(fig_group)) %>%
+      group_by(fig_group, variable, envfit_r2) %>% summarise(med = median(rho, na.rm = TRUE), share_same = mean(fdr < CFG$fdr & sign(rho) == sign(median(rho, na.rm = TRUE)), na.rm = TRUE), .groups = "drop")
+    cg$y <- gsum$y[match(cg$fig_group, gsum$fig_group)]; cg$x <- match(cg$variable, vars_c); hd <- unique(cg[, c("variable", "envfit_r2", "x")])
+    write.csv(data.frame(group = gsum$label[match(cg$fig_group, gsum$fig_group)], variable = cg$variable, envfit_r2 = cg$envfit_r2, median_rho_of_otus = cg$med, share_otus_significant_same_sign = cg$share_same),
+              out_t(sprintf("%s_envfit_correlation_median.csv", CFG$fig_rank)), row.names = FALSE)
+    lim_c <- max(0.2, min(0.6, max(abs(cg$med), na.rm = TRUE)))
+    pC <- ggplot(cg) + geom_tile(aes(x, y, fill = med), width = 0.94, height = 0.94) + geom_point(data = cg[cg$share_same >= 0.5, ], aes(x, y), size = 0.8, colour = "grey10") + sep_layer +
+      geom_text(data = hd, aes(x, n + 1.0, label = sprintf("%.2f", envfit_r2)), size = 2.4, fontface = "bold") + geom_text(data = hd, aes(x, n + 1.9, label = variable), angle = 90, hjust = 0, size = 2.5) +
+      scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B", midpoint = 0, limits = c(-lim_c, lim_c), oob = scales::squish, name = "median\nrho", guide = guide_colourbar(barheight = 4, barwidth = 0.5)) +
+      scale_x_continuous(limits = c(0.4, length(vars_c) + 0.6), expand = c(0, 0), breaks = NULL) + ylim_ +
+      labs(x = paste0("Median ", if (any(cor_long$strategy_partialled)) "partial " else "", "Spearman correlation of the OTUs\nwith the envfit variables (top: envfit r2;\ndot: at least half of the OTUs significant, same sign)"), y = NULL) +
+      theme_fig + pm + no_y + theme(plot.margin = margin(6, 4, 6, 24), legend.position = "right", panel.grid.major.x = element_blank())
+  }
+  hdr <- function(txt) annotate("text", x = -Inf, y = n + top_pad - 0.2, label = txt, hjust = -0.04, vjust = 1, size = 3.1, fontface = "bold")
+  pT <- pT + labs(title = sprintf("Taxonomy of the %d tested OTUs (domain to OTU)", NT)) + theme(plot.title = element_text(face = "bold", size = 10.5, hjust = 0.5)); pB <- pB + hdr("Differential abundance of the OTUs"); if (!is.null(pC)) pC <- pC + hdr("Link with envfit")
+  cap <- paste("Figure 5. Taxonomy and differential abundance of the", UNIT_PL, "alpine vs lowland soils, summarised by", paste0(CFG$fig_rank, "."),
+    sprintf("%d %s were tested (present in at least %.0f%% of the alpine or of the lowland samples; chloroplast, mitochondria and eukaryote OTUs removed); the figure shows the %d %s with the most tested OTUs (at least %d each; %.0f%% of the tested OTUs), the other OTUs with a %s and the OTUs without one (all the OTUs: supplementary figure and tables/family_differential_abundance.csv).",
+            nrow(fam_all), UNIT_PL, 100 * CFG$min_prev, length(top), RANK_PL, CFG$fig_min_otus, 100 * mean(fam_all$fig_group %in% top), CFG$fig_rank),
+    sprintf("The lineage of a %s is the most frequent lineage of its 97%% OTUs.", UNIT_SG),
+    sprintf("A: circular taxonomic tree of all the %d tested OTUs (domain, phylum, class, order, %s, OTU; branches and outer band coloured by phylum, the %d largest phyla in the legend, the others grey); rings: the log2 fold change of every OTU vs lowland from the GAMs of B (A = alpine, inner ring%s; faded: FDR >= %s); around the circle: the %s of B.", NT, CFG$fig_rank, length(ph_show), if (has_peri) "; P = perialpine, outer ring" else "", CFG$fdr, RANK_PL),
+    sprintf("B, C: rows = the %s with the most tested OTUs (their number in brackets), other %s and OTUs without one.", RANK_PL, RANK_PL),
+    "B: distribution (ridgeline) of the log2 fold changes of the centred log-ratio (CLR) abundance of the OTUs, alpine minus lowland, each from one GAM per OTU (mgcv::bam) with the sequencing strategy (fixed effect), log10 sequencing depth and the share of unmapped reads (smooths), latitude and longitude (spherical spline) and a random effect of the cluster (study / place), on at most",
+    CFG$max_per_cluster, sprintf("samples per cluster; points: the OTUs (blue: enriched in the alpine soils, green: in the lowland soils, FDR < %s, Benjamini-Hochberg across the OTUs; grey: not significant); numbers: the share of the OTUs of the %s enriched in the alpine / in the lowland soils; + / -: the fold changes of the %s are higher / lower than those of all the other tested OTUs (Wilcoxon test, FDR < %s across the rows). CLR values are relative to the geometric mean of the community: a fold change is relative, not absolute, hence the comparison with the other OTUs.", CFG$fdr, CFG$fig_rank, CFG$fig_rank, CFG$fdr),
+    if (has_peri) "Teal: the distribution (dashed outline) and the median (bar) of the fold changes perialpine (non-alpine samples within 20 km of an alpine area) vs lowland, from the same GAMs (perialpine as a third group)." else "",
+    if (!is.null(pC)) paste("C: link with the envfit results of script 4: median over the OTUs of the", CFG$fig_rank, "of their", if (any(cor_long$strategy_partialled)) "partial Spearman correlation (the majority sequencing strategy of every cluster partialled out)" else "Spearman correlation",
+                            "with each of the", length(vars_c), "variables with the highest envfit r2 (", CFG$c_group, "; numbers on top: that r2), across alpine clusters (cluster means); red: the OTUs are more abundant where the variable is high; dot: at least half of the OTUs are significant (FDR <", paste0(CFG$fdr, ") with the sign of the median.")) else "")
+  cl_ <- strwrap(cap, 250); nr <- if (is.null(pC)) 1 else 2; h_in <- max(10, 0.3 * (n + top_pad) + 1.6)        # nr: the panels right of the circle (B, C)
+  w_right <- c(7.2, 4.6)[seq_len(nr)]; W <- (h_in - 0.6) + sum(w_right)
+  png(file.path(out_folder, "fig5_family_tree_differential_abundance.png"), width = W, height = h_in + 0.17 * length(cl_), units = "in", res = 300)
+  grid.newpage(); pushViewport(viewport(layout = grid.layout(2, 1 + nr, widths = unit(c(h_in - 0.6, w_right), "in"), heights = unit.c(unit(1, "null"), unit(0.17 * length(cl_) + 0.2, "in")))))
+  print(pT, vp = viewport(layout.pos.row = 1, layout.pos.col = 1))                                   # A: the circle, square
+  plots <- list(pB, pC); plots <- plots[!vapply(plots, is.null, TRUE)]
+  gs <- tryCatch({ g <- lapply(plots, ggplotGrob); if (length(unique(vapply(g, function(z) length(z$heights), 1L))) != 1) stop("the plots have different numbers of rows")
+    mh <- do.call(grid::unit.pmax, lapply(g, function(z) z$heights)); lapply(g, function(z) { z$heights <- mh; z }) }, error = function(e) { message("  (the panels could not be aligned exactly: ", conditionMessage(e), ")"); NULL })
+  for (i in seq_along(plots)) { if (!is.null(gs)) { pushViewport(viewport(layout.pos.row = 1, layout.pos.col = i + 1)); grid.draw(gs[[i]]); popViewport() } else print(plots[[i]], vp = viewport(layout.pos.row = 1, layout.pos.col = i + 1)) }
+  tag <- function(txt, col) grid.text(txt, x = unit(0.05, "in"), y = unit(1, "npc") - unit(0.15, "in"), just = c("left", "top"), gp = gpar(fontsize = 16, fontface = "bold"), vp = viewport(layout.pos.row = 1, layout.pos.col = col))
+  tag("A", 1); tag("B", 2); if (!is.null(pC)) tag("C", 3)
+  pushViewport(viewport(layout.pos.row = 2, layout.pos.col = 1:(1 + nr))); grid.text(paste(cl_, collapse = "\n"), x = 0.01, just = "left", gp = gpar(fontsize = 9)); popViewport(2); dev.off()
+  saveRDS(list(tree = pT, ridges = pB, envfit = pC), file.path(out_folder, "fig5_panels.rds"))
+  sig_rows <- gsum[is.finite(gsum$fdr) & gsum$fdr < CFG$fdr, ]
+  message(sprintf("Figure 5: %d rows; %d with OTU fold changes different from the other OTUs (FDR < %.2f): %s", n, nrow(sig_rows), CFG$fdr,
+                  paste(sprintf("%s (median %+.2f, %.0f%% alpine / %.0f%% lowland)", sig_rows$label, sig_rows$median_lfc, 100 * sig_rows$share_up, 100 * sig_rows$share_down), collapse = ", ")))
+
+  # SUPPLEMENTARY: volcano plot of all the tested OTUs, coloured by phylum (the 8 phyla with the most OTUs)
+  ph_v <- ifelse(nzchar(fam_all$r_phylum), fam_all$r_phylum, "(no phylum)"); top_ph <- names(sort(table(ph_v), decreasing = TRUE))[seq_len(min(8, length(unique(ph_v))))]
+  fam_all$ph_v <- factor(ifelse(ph_v %in% top_ph, ph_v, "other phyla"), levels = c(top_ph, "other phyla"))
+  pal_v <- c(setNames(grDevices::hcl.colors(max(3, length(top_ph)), "Dark 3")[seq_along(top_ph)], top_ph), `other phyla` = "grey70")
+  pV <- ggplot(fam_all, aes(lfc, -log10(pmax(fdr, 1e-300)))) + geom_hline(yintercept = -log10(CFG$fdr), linetype = "dashed", colour = "grey40") + geom_vline(xintercept = 0, colour = "grey40") +
+    geom_point(aes(colour = ph_v, size = read_share), alpha = 0.7) + scale_colour_manual(values = pal_v, name = "Phylum") + scale_size_area(max_size = 4, name = "Share of\nthe reads", labels = scales::percent) +
+    labs(x = "log2 fold change in CLR abundance (alpine - lowland)", y = "-log10 FDR", title = sprintf("Supplementary Figure 5: all the %d tested %s", nrow(fam_all), UNIT_PL),
+         subtitle = sprintf("GAM per OTU (as Figure 5B); dashed: FDR = %s; size: share of the reads of the analysed samples", CFG$fdr)) + theme_fig
+  ggsave(file.path(out_folder, "figS5_volcano_otus.png"), pV, width = 9, height = 6.5, dpi = 300)
+  grp_fig <- gsum
+}
+
 
 # SUPPLEMENTARY: all the tested families, in taxonomic order, a page of at most si_per_page families (a phylum is kept on one page when it fits)
 pages <- NULL
@@ -422,7 +640,7 @@ if (isTRUE(CFG$si_all_families) && sum(fam_all$shown_in_figure) < n_tested) {
   for (idx in runs) { if (length(idx) > per) { flush(); for (ch in split(idx, ceiling(seq_along(idx) / per))) pages[[length(pages) + 1]] <- ch }
                       else if (length(cur) + length(idx) > per) { flush(); cur <- idx } else cur <- c(cur, idx) }
   flush(); K <- length(pages)
-  for (k in seq_len(K)) draw_fig(fam_all[pages[[k]], ], sprintf("figS5_family_tree_differential_abundance_all_page%02d_of_%02d.png", k, K), sprintf("Supplementary Figure 5 (page %d of %d).", k, K),
+  for (k in seq_len(K)) draw_fig(fam_all[pages[[k]], ], sprintf("figS5_family_tree_differential_abundance_all_page%02d_of_%02d.png", k, K), sprintf("Supplementary Figure 5%s (page %d of %d).", if (otu_mode) " (all the OTUs)" else "", k, K),
                                  sprintf("the %s %d to %d of the %d tested (all of them, in taxonomic order; the tested %s being those", UNIT_PL, min(pages[[k]]), max(pages[[k]]), n_tested, UNIT_PL))
   fam_all$si_page <- NA_integer_; for (k in seq_len(K)) fam_all$si_page[pages[[k]]] <- k
   message(sprintf("Supplementary figure: all %d tested units on %d page(s) of at most %d", n_tested, K, per))

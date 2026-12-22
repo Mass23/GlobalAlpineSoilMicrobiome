@@ -9,6 +9,8 @@
 #   D (bottom left)     : richness and Shannon vs the proportion of unmapped reads (GAM, per group)
 #   E (bottom right)    : alpine-vs-lowland difference in richness and Shannon with and without
 #                         adjusting for the unmapped proportion: does it explain the discrepancy?
+#   THREE GROUPS (v2026-12-21): Lowland, Perialpine (non-alpine, within 20 km of an alpine polygon) and Alpine, from the column perialpine_alpine
+#   (microbeatlas_filter_data.R; without it: two groups, from Alpine). Lowland is the reference: every test is alpine vs lowland and perialpine vs lowland.
 #   All GAMs (B, D, E) have the SEQUENCING STRATEGY (AMPLICON / WGS, column `strategy`) as a fixed effect; B and D show the curves of the most
 #   frequent strategy, E compares every alpine sample with itself as lowland (same strategy). C (raw distributions) is not adjusted.
 #
@@ -38,8 +40,8 @@ dir.create(out_folder, recursive = TRUE, showWarnings = FALSE)
 CFG <- list(
   alpha_file  = sample_table,
   map_ylim    = c(-60, 83),     # latitude window of the map (Antarctica is cut by default)
-  pt_size     = c(Lowland = 0.5,  Alpine = 0.8),    # map point sizes
-  pt_alpha    = c(Lowland = 0.35, Alpine = 0.8),    # map point transparencies
+  pt_size     = c(Lowland = 0.5,  Perialpine = 0.6, Alpine = 0.8),    # map point sizes
+  pt_alpha    = c(Lowland = 0.35, Perialpine = 0.6, Alpine = 0.8),    # map point transparencies
   depth_xmax  = 5e5,            # panel B: x axis is cut here (reads)
   log_y       = TRUE,           # panel B: log10 y axis for observed OTUs
   k_space     = 60,             # basis dimension of the sos spatial spline
@@ -52,12 +54,13 @@ CFG <- list(
   min_cluster_n = 5,              # clusters with fewer samples (in the model data) share ONE level, as do samples without a cluster_id
   thin_alpine   = FALSE,          # thin a group to one random sample per location BEFORE modelling (cheaper, but discards samples): alpine ...
   thin_lowland  = TRUE,           # ... and lowland (data-rich: thinning costs little)
+  thin_perialpine = TRUE,         # ... and perialpine
   max_re_levels = 3000,           # safety: the random effect may have at most this many levels (the cost grows steeply with the levels)
   n_plot_lowland = 20000,       # lowland points drawn behind the GAM curves (plot only)
   fig_width   = 13,             # inches
   row_heights = c(6, 4.2, 3.8), # inches: map | B, C | D, E
   nthreads    = 4,
-  cols        = c(Lowland = "#7C9885", Alpine = "#2B6CB0")   # greyish green vs blue
+  cols        = c(Lowland = "#7C9885", Perialpine = "#4FA3A5", Alpine = "#2B6CB0")   # greyish green, teal, blue
 )
 set.seed(1)
 
@@ -105,19 +108,41 @@ cluster_sites <- function(lat, lon, radius_m) {
 # WGS (16S reads of shotgun metagenomes); samples without a run are UNKNOWN. The most frequent level is the reference: curves are drawn for it, and
 # alpine is compared with lowland at the same strategy. A model whose data hold a single level leaves the term out. For pairs of samples, the
 # pair of strategies (e.g. "AMPLICON x WGS") is the fixed effect.
-strategy_of <- function(tab) {
+# The run table holds the SRA library strategies (AMPLICON, WGS, RNA-SEQ, WGA, CLONE, EST, ...). They are grouped (STRATEGY_GROUPS; the column of the
+# table keeps the raw value): AMPLICON; WGS = shotgun DNA (WGS, WGA, WCS); RNA-SEQ = metatranscriptomes; everything else and UNKNOWN = OTHER. A group with
+# fewer than STRATEGY_MIN_N samples (of the table given) joins OTHER.
+STRATEGY_GROUPS <- c(AMPLICON = "AMPLICON", WGS = "WGS", WGA = "WGS", WCS = "WGS", "RNA-SEQ" = "RNA-SEQ")
+STRATEGY_MIN_N <- 30
+strategy_of <- function(tab, quiet = FALSE) {
   if (!"strategy" %in% names(tab)) {
     message("WARNING: the sample table has no column 'strategy' (written by microbeatlas_filter_data.R): the models are NOT adjusted for the sequencing strategy")
     return(factor(rep("UNKNOWN", nrow(tab))))
   }
-  s <- toupper(trimws(as.character(tab$strategy))); s[is.na(s) | !nzchar(s) | s == "NA"] <- "UNKNOWN"
-  factor(s, levels = names(sort(table(s), decreasing = TRUE)))
+  raw <- toupper(trimws(as.character(tab$strategy))); raw[is.na(raw) | !nzchar(raw) | raw == "NA"] <- "UNKNOWN"
+  s <- unname(STRATEGY_GROUPS[raw]); s[is.na(s)] <- "OTHER"
+  small <- setdiff(names(which(table(s) < STRATEGY_MIN_N)), "OTHER"); s[s %in% small] <- "OTHER"
+  if (!quiet && length(unique(raw)) > 1) {
+    tb <- table(raw, s); grp <- sort(unique(s))
+    message("Sequencing strategy groups (raw SRA strategy -> group, samples): ", paste(vapply(grp, function(g) sprintf("%s = %s", g, paste(sprintf("%s %d", rownames(tb)[tb[, g] > 0], tb[tb[, g] > 0, g]), collapse = ", ")), ""), collapse = " | "))
+    if (length(small)) message("  groups with fewer than ", STRATEGY_MIN_N, " samples moved to OTHER: ", paste(small, collapse = ", "))
+  }
+  s <- factor(s, levels = names(sort(table(s), decreasing = TRUE)))
+  if ("AMPLICON" %in% levels(s)) s <- relevel(s, "AMPLICON")                                    # amplicon is the reference (the most frequent in MicrobeAtlas)
+  s
 }
 strategy_rhs <- function(f) if (nlevels(droplevels(factor(f))) > 1) "+ strategy" else ""
 strategy_pair <- function(a, b) { a <- as.character(a); b <- as.character(b); ifelse(a <= b, paste(a, b, sep = " x "), paste(b, a, sep = " x ")) }
 strategy_table <- function(group, strategy, what = "samples") {
   tb <- table(group, strategy); message(sprintf("Sequencing strategy (%s): %s", what, paste(vapply(rownames(tb), function(g) sprintf("%s %s", g, paste(sprintf("%s %d (%.0f%%)", colnames(tb), tb[g, ], 100 * tb[g, ] / max(sum(tb[g, ]), 1)), collapse = ", ")), ""), collapse = " | ")))
 }
+
+# The group of every sample: Lowland / Perialpine / Alpine from perialpine_alpine (written by microbeatlas_filter_data.R), else Lowland / Alpine from Alpine
+group3_of <- function(tab) {
+  if ("perialpine_alpine" %in% names(tab)) g <- as.character(tab$perialpine_alpine) else {
+    message("NOTE: no column perialpine_alpine in the sample table: two groups (Lowland / Alpine)"); g <- as.character(tab$Alpine) }
+  factor(g, levels = c("Lowland", "Perialpine", "Alpine"))
+}
+GRP_LAB <- c(Alpine = "alpine", Perialpine = "perialpine")
 
 ## ---- 1. Data -------------------------------------------------------------------
 # The sample table is a TSV without quoting (its text fields contain commas): read it with quote = "" so that
@@ -134,7 +159,7 @@ if (length(missing_cols)) stop("Missing columns in ", CFG$alpha_file, ": ",
 
 d <- raw %>%
   mutate(
-    Alpine        = factor(Alpine, levels = c("Lowland", "Alpine")),
+    Alpine        = group3_of(raw),            # Lowland / Perialpine / Alpine (the name `Alpine` is kept: it is the group factor)
     lon           = Longitude,
     lat           = Latitude,
     reads         = alpha_total_n_reads,       # mapped reads = depth behind the alpha metrics
@@ -146,10 +171,11 @@ d <- raw %>%
   ) %>%
   filter(is.finite(lon), is.finite(lat), abs(lon) <= 180, abs(lat) <= 90,
          is.finite(reads), reads > 0, is.finite(richness), !is.na(Alpine))
-d$AlpineO <- factor(d$Alpine, levels = c("Lowland", "Alpine"), ordered = TRUE)   # for difference smooths
+d$Alpine <- droplevels(d$Alpine); GRP <- levels(d$Alpine); NONLOW <- setdiff(GRP, "Lowland")      # the groups compared with lowland
+d$AlpineO <- factor(d$Alpine, levels = GRP, ordered = TRUE)   # for difference smooths: one per non-lowland group
 
 n_grp <- table(d$Alpine)
-message(sprintf("%d samples: %d lowland, %d alpine", nrow(d), n_grp["Lowland"], n_grp["Alpine"]))
+message(sprintf("%d samples: %s", nrow(d), paste(sprintf("%s %d", names(n_grp), as.integer(n_grp)), collapse = ", ")))
 strategy_table(d$Alpine, d$strategy)
 grp_labels <- setNames(sprintf("%s (n = %s)", names(n_grp), format(as.integer(n_grp), big.mark = ",", trim = TRUE)),
                        names(n_grp))
@@ -171,9 +197,11 @@ if (n_outside > 0) message(n_outside, " samples fall outside the map latitude wi
 pA <- ggplot() +
   geom_polygon(data = world, aes(long, lat, group = group),
                fill = "grey93", colour = "grey75", linewidth = 0.15) +
-  # lowland first, alpine on top so the (few) alpine points are not hidden
+  # lowland first, then perialpine, alpine on top so the (few) alpine points are not hidden
   geom_point(data = filter(d, Alpine == "Lowland"), aes(lon, lat, colour = Alpine),
              size = CFG$pt_size[["Lowland"]], alpha = CFG$pt_alpha[["Lowland"]], shape = 16) +
+  geom_point(data = filter(d, Alpine == "Perialpine"), aes(lon, lat, colour = Alpine),
+             size = CFG$pt_size[["Perialpine"]], alpha = CFG$pt_alpha[["Perialpine"]], shape = 16) +
   geom_point(data = filter(d, Alpine == "Alpine"), aes(lon, lat, colour = Alpine),
              size = CFG$pt_size[["Alpine"]], alpha = CFG$pt_alpha[["Alpine"]], shape = 16) +
   scale_colour_manual(values = CFG$cols, labels = grp_labels, name = NULL) +
@@ -193,7 +221,7 @@ dm <- d %>% filter(is.finite(unmapped_prop), richness > 0, shannon > 0)
 # thinned to one random sample per location (thin_alpine / thin_lowland), which makes the random effect cheaper.
 set.seed(7); n0 <- nrow(dm); keep_rows <- rep(TRUE, nrow(dm))
 for (g in levels(dm$Alpine)) {
-  if (isTRUE(if (g == "Alpine") CFG$thin_alpine else CFG$thin_lowland)) {
+  if (isTRUE(switch(g, Alpine = CFG$thin_alpine, Perialpine = CFG$thin_perialpine, CFG$thin_lowland))) {
     ix <- which(dm$Alpine == g); keep_rows[ix] <- FALSE
     keep_rows[ix[thin_sites(dm$lat[ix], dm$lon[ix], CFG$thin_m)]] <- TRUE
   }
@@ -222,14 +250,14 @@ if (use_re) {
                   paste(sprintf("%s (%.1f%%)", names(head(big, 3)), 100 * as.integer(head(big, 3)) / nrow(dm)), collapse = ", ")))
 } else dm$re_cluster <- factor(rep("none", nrow(dm)))
 excl_for <- function(m) intersect(c("s(lat,lon)", re_labels), vapply(m$smooth, function(s) s$label, ""))   # no spatial term, no cluster effect
-message(sprintf("%d samples in the models (of %d): alpine %d, lowland %d (thinning: alpine %s, lowland %s)",
-                nrow(dm), n0, sum(dm$Alpine == "Alpine"), sum(dm$Alpine == "Lowland"), isTRUE(CFG$thin_alpine), isTRUE(CFG$thin_lowland)))
+message(sprintf("%d samples in the models (of %d): %s (thinning: alpine %s, perialpine %s, lowland %s)",
+                nrow(dm), n0, paste(sprintf("%s %d", GRP, as.integer(table(dm$Alpine)[GRP])), collapse = ", "), isTRUE(CFG$thin_alpine), isTRUE(CFG$thin_perialpine), isTRUE(CFG$thin_lowland)))
 
 fam <- list(richness = nb(), shannon = Gamma(link = "log"))
 resp_lab <- c(richness = "Observed OTUs", shannon = "Shannon index")
 
-# Lowland = reference level: the by-smooths (ordered factor) are alpine MINUS lowland, so their
-# p-values test whether the alpine curve differs in shape from the lowland one
+# Lowland = reference level: the by-smooths (ordered factor) are alpine MINUS lowland and perialpine MINUS lowland, so their
+# p-values test whether the alpine (perialpine) curve differs in shape from the lowland one
 sm1 <- function(v, by = NULL) sprintf("s(%s, bs = '%s', k = %d%s)", v, CFG$bs_smooth, CFG$k_smooth,
                                       if (is.null(by)) "" else paste0(", by = ", by))
 base_rhs <- paste("Alpine +", sm1("log10_reads"), "+", sm1("log10_reads", "AlpineO"),
@@ -261,19 +289,17 @@ strat_tab <- bind_rows(lapply(names(fits_u), function(k) { pt <- summary(fits_u[
 if (nrow(strat_tab)) { write.csv(strat_tab, file.path(out_folder, "fig1_strategy_effect.csv"), row.names = FALSE)
   for (i in which(grepl("__m0$", strat_tab$model))) message(sprintf("  strategy effect (%s): %s vs %s %+.0f%% (p %s)", sub("__m0$", "", strat_tab$model[i]), strat_tab$level[i], str_ref, strat_tab$pct[i], format.pval(strat_tab$p[i], digits = 2))) }
 
-# tests of alpine vs lowland: level (parametric term) and curve shape (difference smooth)
-gam_tests <- function(m, term = "log10_reads") {
+# tests of a group (alpine or perialpine) vs lowland: level (parametric term) and curve shape (difference smooth)
+gam_tests <- function(m, term = "log10_reads", lev = "Alpine") {
   sm <- summary(m); pt <- sm$p.table; st <- sm$s.table
-  i <- which(grepl("AlpineO", rownames(st)) & grepl(term, rownames(st), fixed = TRUE))
-  c(level_p = pt["AlpineAlpine", ncol(pt)], shape_p = if (length(i)) st[i[1], ncol(st)] else NA_real_)
+  i <- which(grepl(paste0("AlpineO", lev), rownames(st), fixed = TRUE) & grepl(term, rownames(st), fixed = TRUE))
+  c(level_p = pt[paste0("Alpine", lev), ncol(pt)], shape_p = if (length(i)) st[i[1], ncol(st)] else NA_real_)
 }
 
 ## ---- 4. Panel B: richness vs sequencing depth ------------------------------------------
 m0 <- fits_u[["richness__m0"]]
-tB <- gam_tests(m0)
-annB <- data.frame(label = sprintf("Alpine vs lowland\nLevel: %s (p %s)\nDepth-curve shape: %s (p %s)",
-                                   stars(tB[["level_p"]]), fmt_p(tB[["level_p"]]),
-                                   stars(tB[["shape_p"]]), fmt_p(tB[["shape_p"]])))
+annB <- data.frame(label = paste(vapply(rev(NONLOW), function(lev) { tB <- gam_tests(m0, lev = lev)
+  sprintf("%s vs lowland: level %s, depth-curve shape %s", tools::toTitleCase(GRP_LAB[[lev]]), stars(tB[["level_p"]]), stars(tB[["shape_p"]])) }, ""), collapse = "\n"))
 
 grid_depth <- bind_rows(lapply(levels(dm$Alpine), function(a) {
   x <- dm$log10_reads[dm$Alpine == a]
@@ -294,8 +320,10 @@ grid_depth$hi  <- li(pr$fit + 1.96 * pr$se.fit)
 
 # background points (all alpine, a random subset of lowland: for drawing only)
 low_idx <- which(dm$Alpine == "Lowland")
-bg <- bind_rows(dm[dm$Alpine == "Alpine", ],
-                dm[sample(low_idx, min(CFG$n_plot_lowland, length(low_idx))), ])
+peri_idx <- which(dm$Alpine == "Perialpine")
+bg <- bind_rows(dm[sample(low_idx, min(CFG$n_plot_lowland, length(low_idx))), ],
+                dm[peri_idx[sample.int(length(peri_idx), min(CFG$n_plot_lowland, length(peri_idx)))], ],
+                dm[dm$Alpine == "Alpine", ])
 
 pB <- ggplot() +
   geom_point(data = bg, aes(reads, richness, colour = Alpine), size = 0.4, alpha = 0.15, shape = 16) +
@@ -326,35 +354,36 @@ long <- d %>%
 
 # Wilcoxon rank-sum test; Cliff's delta = 2W/(n1 n2) - 1 (> 0: alpine tends to be higher).
 # With this many samples p-values are tiny: read the effect size.
-wil <- long %>% group_by(metric) %>% group_modify(~ {
-  x <- .x$value[.x$Alpine == "Alpine"]; y <- .x$value[.x$Alpine == "Lowland"]
+wil <- long %>% group_by(metric) %>% group_modify(~ bind_rows(lapply(NONLOW, function(lev) {
+  x <- .x$value[.x$Alpine == lev]; y <- .x$value[.x$Alpine == "Lowland"]
   w <- suppressWarnings(wilcox.test(x, y, exact = FALSE))
-  data.frame(n_alpine = length(x), n_lowland = length(y), W = unname(w$statistic), p = w$p.value,
+  data.frame(group = lev, n_group = length(x), n_lowland = length(y), W = unname(w$statistic), p = w$p.value,
              cliffs_delta = 2 * unname(w$statistic) / (length(x) * length(y)) - 1,
-             median_alpine = median(x), median_lowland = median(y))
-}) %>% ungroup()
+             median_group = median(x), median_lowland = median(y))
+}))) %>% ungroup()
 write.csv(wil, file.path(out_folder, "fig1_panelC_wilcoxon.csv"), row.names = FALSE)
 print(wil)
 # significance bracket above each pair of boxes: stars + effect size
 brk <- long %>% group_by(metric) %>%
   summarise(ymax = max(value), r = diff(range(value)), .groups = "drop") %>%
   left_join(wil, by = "metric") %>%
-  mutate(y_line = ymax + 0.03 * r, y_delta = ymax + 0.13 * r, star = stars(p),
-         delta_lab = sprintf("Cliff's \u03B4 = %.2f", cliffs_delta))
+  mutate(k = match(group, rev(NONLOW)) - 1,                                    # the alpine bracket above the perialpine one
+         x_end = match(group, GRP), y_line = ymax + (0.03 + 0.2 * k) * r, y_delta = y_line + 0.08 * r, star = stars(p),
+         delta_lab = sprintf("\u03B4 = %.2f", cliffs_delta))
 
 pC <- ggplot(long, aes(Alpine, value, fill = Alpine)) +
   geom_boxplot(outlier.size = 0.3, outlier.alpha = 0.25, width = 0.5, linewidth = 0.4) +
-  geom_segment(data = brk, aes(x = 1, xend = 2, y = y_line, yend = y_line), linewidth = 0.4, inherit.aes = FALSE) +
-  geom_text(data = filter(brk, star != "ns"), aes(x = 1.5, y = y_line, label = star),
-            vjust = -0.15, size = 5.5, inherit.aes = FALSE) +
-  geom_text(data = filter(brk, star == "ns"), aes(x = 1.5, y = y_line, label = star),
-            vjust = -0.45, size = 3.5, inherit.aes = FALSE) +
-  geom_text(data = brk, aes(x = 1.5, y = y_delta, label = delta_lab), vjust = 0, size = 3, inherit.aes = FALSE) +
+  geom_segment(data = brk, aes(x = 1, xend = x_end, y = y_line, yend = y_line), linewidth = 0.4, inherit.aes = FALSE) +
+  geom_text(data = filter(brk, star != "ns"), aes(x = (1 + x_end) / 2, y = y_line, label = paste(star, delta_lab)),
+            vjust = -0.3, size = 2.8, inherit.aes = FALSE) +
+  geom_text(data = filter(brk, star == "ns"), aes(x = (1 + x_end) / 2, y = y_line, label = paste("ns", delta_lab)),
+            vjust = -0.3, size = 2.8, inherit.aes = FALSE) +
   facet_wrap(~metric, nrow = 1, scales = "free_y", labeller = label_wrap_gen(14)) +
   scale_fill_manual(values = CFG$cols, guide = "none") +
-  scale_y_continuous(expand = expansion(mult = c(0.02, 0.25))) +
+  scale_y_continuous(expand = expansion(mult = c(0.02, 0.45))) +
+  scale_x_discrete(labels = c(Lowland = "Low.", Perialpine = "Peri.", Alpine = "Alp.")) +
   labs(tag = "C", x = NULL, y = NULL,
-       subtitle = "Wilcoxon rank-sum test; \u03B4 = Cliff's delta (> 0: alpine higher)") +
+       subtitle = "Vs lowland: Wilcoxon; \u03B4 = Cliff's delta (> 0: higher)") +
   theme_fig
 
 ## ---- 6. Panel D: richness and Shannon vs the unmapped proportion ----------------------------------
@@ -379,13 +408,13 @@ pu <- bind_rows(lapply(names(fam), pred_unm))
 pu$response <- factor(pu$response, levels = resp_lab)
 
 # does the curve against the unmapped proportion differ between alpine and lowland? (difference smooth)
-unm_tests <- bind_rows(lapply(names(fam), function(resp) {
+unm_tests <- bind_rows(lapply(names(fam), function(resp) bind_rows(lapply(NONLOW, function(lev) {
   m <- fits_u[[paste(resp, "m1g", sep = "__")]]; st <- summary(m)$s.table
-  i <- which(grepl("AlpineO", rownames(st)) & grepl("unmapped_prop", rownames(st), fixed = TRUE))
-  data.frame(response = resp, unmapped_shape_diff_p = if (length(i)) st[i[1], ncol(st)] else NA_real_)
-}))
-annD <- data.frame(response = factor(resp_lab[unm_tests$response], levels = resp_lab),
-                   label = sprintf("Curves differ between groups: %s", stars(unm_tests$unmapped_shape_diff_p)))
+  i <- which(grepl(paste0("AlpineO", lev), rownames(st), fixed = TRUE) & grepl("unmapped_prop", rownames(st), fixed = TRUE))
+  data.frame(response = resp, group = lev, unmapped_shape_diff_p = if (length(i)) st[i[1], ncol(st)] else NA_real_)
+}))))
+annD <- unm_tests %>% group_by(response) %>% summarise(label = paste(sprintf("%s curve differs from lowland: %s", tools::toTitleCase(GRP_LAB[group]), stars(unmapped_shape_diff_p)), collapse = "\n"), .groups = "drop") %>%
+  mutate(response = factor(resp_lab[response], levels = resp_lab))
 
 pD <- ggplot(pu, aes(x, fit, colour = Alpine)) +
   geom_ribbon(aes(ymin = lo, ymax = hi, fill = Alpine), alpha = 0.3, colour = NA) +
@@ -403,14 +432,14 @@ pD <- ggplot(pu, aes(x, fit, colour = Alpine)) +
 ## ---- 7. Panel E: does the unmapped proportion explain the alpine-lowland difference? ---------------------
 # (a) Coefficient of the Alpine term (log scale), kept in a table for reference. With a COMMON curve
 #     for the unmapped proportion (m1) it is misleading when the groups' curves differ (panel D).
-coef_tab <- bind_rows(lapply(names(fam), function(resp) bind_rows(lapply(c("m0", "m1"), function(mm) {
-  m <- fits_u[[paste(resp, mm, sep = "__")]]; sm <- summary(m); pt <- sm$p.table
-  b <- pt["AlpineAlpine", "Estimate"]; se <- pt["AlpineAlpine", "Std. Error"]
-  data.frame(response = resp, model = mm, beta = b, se = se,
+coef_tab <- bind_rows(lapply(names(fam), function(resp) bind_rows(lapply(c("m0", "m1"), function(mm) bind_rows(lapply(NONLOW, function(lev) {
+  m <- fits_u[[paste(resp, mm, sep = "__")]]; sm <- summary(m); pt <- sm$p.table; rn <- paste0("Alpine", lev)
+  b <- pt[rn, "Estimate"]; se <- pt[rn, "Std. Error"]
+  data.frame(response = resp, model = mm, group = lev, beta = b, se = se,
              pct = 100 * (exp(b) - 1), pct_lo = 100 * (exp(b - 1.96 * se) - 1),
-             pct_hi = 100 * (exp(b + 1.96 * se) - 1), p = pt["AlpineAlpine", ncol(pt)],
-             depth_shape_p = gam_tests(m)[["shape_p"]], AIC = AIC(m), dev_expl = sm$dev.expl)
-}))))
+             pct_hi = 100 * (exp(b + 1.96 * se) - 1), p = pt[rn, ncol(pt)],
+             depth_shape_p = gam_tests(m, lev = lev)[["shape_p"]], AIC = AIC(m), dev_expl = sm$dev.expl)
+}))))))
 write.csv(coef_tab, file.path(out_folder, "fig1_panelE_alpine_coefficients.csv"), row.names = FALSE)
 write.csv(unm_tests, file.path(out_folder, "fig1_panelD_unmapped_group_difference.csv"), row.names = FALSE)
 
@@ -418,8 +447,8 @@ write.csv(unm_tests, file.path(out_folder, "fig1_panelD_unmapped_group_differenc
 #     prediction with its own (alpine) status vs the same sample (same depth, unmapped proportion,
 #     location and sequencing strategy) treated as lowland, averaged on the log scale. This stays valid when the two
 #     groups have different curves, which the single Alpine coefficient does not.
-alpine_att <- function(m) {
-  nd1 <- dm[dm$Alpine == "Alpine", ]
+alpine_att <- function(m, lev = "Alpine") {                   # the samples of group `lev` (alpine or perialpine) vs the same samples as lowland
+  nd1 <- dm[dm$Alpine == lev, ]
   nd0 <- nd1
   nd0$Alpine  <- factor("Lowland", levels = levels(dm$Alpine))
   nd0$AlpineO <- factor("Lowland", levels = levels(dm$Alpine), ordered = TRUE)
@@ -431,8 +460,8 @@ alpine_att <- function(m) {
              pct_lo = 100 * (exp(est - 1.96 * se) - 1), pct_hi = 100 * (exp(est + 1.96 * se) - 1),
              p = 2 * pnorm(-abs(est / se)))
 }
-att_tab <- bind_rows(lapply(names(fam), function(resp) bind_rows(lapply(c("m0", "m1g"), function(mm)
-  cbind(response = resp, model = mm, alpine_att(fits_u[[paste(resp, mm, sep = "__")]]))))))
+att_tab <- bind_rows(lapply(names(fam), function(resp) bind_rows(lapply(c("m0", "m1g"), function(mm) bind_rows(lapply(NONLOW, function(lev)
+  cbind(response = resp, model = mm, group = lev, alpine_att(fits_u[[paste(resp, mm, sep = "__")]], lev))))))))
 write.csv(att_tab, file.path(out_folder, "fig1_panelE_alpine_effect.csv"), row.names = FALSE)
 print(att_tab)
 
@@ -440,17 +469,20 @@ att_tab <- att_tab %>%
   mutate(star = stars(p),
          response = factor(resp_lab[response], levels = resp_lab),
          model = factor(c(m0 = "Space + depth", m1g = "+ unmapped proportion")[model],
-                        levels = c("+ unmapped proportion", "Space + depth")))
+                        levels = c("+ unmapped proportion", "Space + depth")),
+         group = factor(group, levels = rev(NONLOW)))
 
-pE <- ggplot(att_tab, aes(pct, model)) +
+pd_e <- position_dodge(width = 0.55)
+pE <- ggplot(att_tab, aes(pct, model, colour = group)) +
   geom_vline(xintercept = 0, linetype = 2, colour = "grey50") +
-  geom_pointrange(aes(xmin = pct_lo, xmax = pct_hi), size = 0.6) +
-  geom_text(aes(x = pct_hi, label = star), hjust = -0.4, vjust = 0.3, size = 5) +
+  geom_pointrange(aes(xmin = pct_lo, xmax = pct_hi), size = 0.45, position = pd_e) +
+  geom_text(aes(x = pct_hi, label = star), hjust = -0.4, vjust = 0.75, size = 4, position = pd_e, show.legend = FALSE) +
+  scale_colour_manual(values = CFG$cols, name = NULL, breaks = NONLOW) +
   facet_wrap(~response, ncol = 1, scales = "free_x") +
   scale_x_continuous(expand = expansion(mult = c(0.05, 0.3))) +
-  labs(tag = "E", x = "Alpine vs same samples as lowland (%, 95% CI)", y = NULL,
+  labs(tag = "E", x = "Group vs the same samples as lowland (%, 95% CI)", y = NULL,
        subtitle = "Stars: differs from 0") +
-  theme_fig + theme(strip.text = element_text(size = 9))
+  theme_fig + theme(strip.text = element_text(size = 9), legend.position = if (length(NONLOW) > 1) "bottom" else "none")
 
 ## ---- 8. Assemble and save --------------------------------------------------------------------
 png(file.path(out_folder, "fig1_alpha_overview.png"), width = CFG$fig_width,

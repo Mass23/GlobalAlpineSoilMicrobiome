@@ -3,6 +3,11 @@
 # 2_alpha_beta_elevation_latitude.R  --  Figure 2
 # Alpha AND beta diversity along ELEVATION and LATITUDE, alpine vs lowland.
 #
+# THREE GROUPS (v2026-12-21): Lowland, Perialpine (non-alpine, within 20 km of an alpine polygon) and Alpine (column perialpine_alpine; without it:
+#   two groups). Lowland is the reference of every test. The alpha GAMs have a difference smooth per non-lowland group; the beta part draws perialpine
+#   samples from the replicate draws too (rep_XX flags of define_lowland_sets.py) and has six pair types (within each group and between every two), of
+#   which beta_types_plot are drawn (all are in the tables).
+#
 # PART A  alpha diversity (Observed OTUs, Shannon, Pielou J) and the UNMAPPED READ PROPORTION
 #   vs elevation and latitude (the unmapped proportion is modelled as a response too: Supplementary
 #   Figure 2; there the unmapped terms are not used as covariates), and Supplementary Figure 3:
@@ -131,6 +136,7 @@ CFG <- list(
   min_cluster_n = 5,              # clusters with fewer samples (in the model data) share ONE level, as do samples without a cluster_id
   thin_alpine   = FALSE,          # thin a group to one random sample per location BEFORE modelling (cheaper, but discards samples): alpine ...
   thin_lowland  = TRUE,           # ... and lowland (data-rich: thinning costs little)
+  thin_perialpine = TRUE,         # ... and perialpine
   max_re_levels = 3000,           # safety: the random effect may have at most this many levels (the cost grows steeply with the levels)
   gradient_axes = "raw",        # x axes of the ALPHA gradients (Figure 2A, B): "raw" = elevation and latitude; "normalised" = elevation as the residual
                                 #   of a lat/lon surface, latitude as the residual of an elevation relation (a SENSITIVITY analysis: alpha part
@@ -165,9 +171,10 @@ CFG <- list(
   main_alpha_metrics = c("richness", "shannon", "pielou"),   # alpha metrics shown in panels A, B
   # --- common ---
   nthreads    = 4,
-  cols        = c(Lowland = "#7C9885", Alpine = "#2B6CB0"),
-  cols_beta   = c("Within lowland" = "#7C9885", "Within alpine" = "#2B6CB0",
-                  "Alpine vs lowland" = "#D98E04")
+  cols        = c(Lowland = "#7C9885", Perialpine = "#4FA3A5", Alpine = "#2B6CB0"),
+  cols_beta   = c("Within lowland" = "#7C9885", "Within perialpine" = "#4FA3A5", "Within alpine" = "#2B6CB0",
+                  "Alpine vs lowland" = "#D98E04", "Perialpine vs lowland" = "#B5A642", "Alpine vs perialpine" = "#9C5BB5"),
+  beta_types_plot = c("Within lowland", "Within perialpine", "Within alpine", "Alpine vs lowland")    # the pair types drawn (all six are modelled and in the tables)
 )
 if (TEST_MODE) {
   CFG$n_alpine_max <- 150; CFG$n_rep <- 1; CFG$n_pairs <- 300
@@ -228,7 +235,14 @@ cluster_sites <- function(lat, lon, radius_m) {
   id
 }
 
-beta_types  <- c("Within lowland", "Within alpine", "Alpine vs lowland")     # pair types
+beta_types  <- c("Within lowland", "Within perialpine", "Within alpine", "Alpine vs lowland", "Perialpine vs lowland", "Alpine vs perialpine")     # pair types
+type_abbr   <- c("Within lowland" = "L", "Within perialpine" = "P", "Within alpine" = "A", "Alpine vs lowland" = "AL", "Perialpine vs lowland" = "PL", "Alpine vs perialpine" = "AP")
+# The group of every sample: Lowland / Perialpine / Alpine from perialpine_alpine (microbeatlas_filter_data.R), else Lowland / Alpine from Alpine
+group3_of <- function(tab) {
+  if ("perialpine_alpine" %in% names(tab)) g <- as.character(tab$perialpine_alpine) else {
+    message("NOTE: no column perialpine_alpine in the sample table: two groups (Lowland / Alpine)"); g <- as.character(tab$Alpine) }
+  factor(g, levels = c("Lowland", "Perialpine", "Alpine"))
+}
 
 sm1 <- function(v, by = NULL) sprintf("s(%s, bs = '%s', k = %d%s)", v, CFG$bs_smooth, CFG$k_smooth,
                                       if (is.null(by)) "" else paste0(", by = ", by))
@@ -284,13 +298,27 @@ assemble_fig <- function(file, rows, leg, caption, width, height, row_heights = 
 # WGS (16S reads of shotgun metagenomes); samples without a run are UNKNOWN. The most frequent level is the reference: curves are drawn for it, and
 # alpine is compared with lowland at the same strategy. A model whose data hold a single level leaves the term out. For pairs of samples, the
 # pair of strategies (e.g. "AMPLICON x WGS") is the fixed effect.
-strategy_of <- function(tab) {
+# The run table holds the SRA library strategies (AMPLICON, WGS, RNA-SEQ, WGA, CLONE, EST, ...). They are grouped (STRATEGY_GROUPS; the column of the
+# table keeps the raw value): AMPLICON; WGS = shotgun DNA (WGS, WGA, WCS); RNA-SEQ = metatranscriptomes; everything else and UNKNOWN = OTHER. A group with
+# fewer than STRATEGY_MIN_N samples (of the table given) joins OTHER.
+STRATEGY_GROUPS <- c(AMPLICON = "AMPLICON", WGS = "WGS", WGA = "WGS", WCS = "WGS", "RNA-SEQ" = "RNA-SEQ")
+STRATEGY_MIN_N <- 30
+strategy_of <- function(tab, quiet = FALSE) {
   if (!"strategy" %in% names(tab)) {
     message("WARNING: the sample table has no column 'strategy' (written by microbeatlas_filter_data.R): the models are NOT adjusted for the sequencing strategy")
     return(factor(rep("UNKNOWN", nrow(tab))))
   }
-  s <- toupper(trimws(as.character(tab$strategy))); s[is.na(s) | !nzchar(s) | s == "NA"] <- "UNKNOWN"
-  factor(s, levels = names(sort(table(s), decreasing = TRUE)))
+  raw <- toupper(trimws(as.character(tab$strategy))); raw[is.na(raw) | !nzchar(raw) | raw == "NA"] <- "UNKNOWN"
+  s <- unname(STRATEGY_GROUPS[raw]); s[is.na(s)] <- "OTHER"
+  small <- setdiff(names(which(table(s) < STRATEGY_MIN_N)), "OTHER"); s[s %in% small] <- "OTHER"
+  if (!quiet && length(unique(raw)) > 1) {
+    tb <- table(raw, s); grp <- sort(unique(s))
+    message("Sequencing strategy groups (raw SRA strategy -> group, samples): ", paste(vapply(grp, function(g) sprintf("%s = %s", g, paste(sprintf("%s %d", rownames(tb)[tb[, g] > 0], tb[tb[, g] > 0, g]), collapse = ", ")), ""), collapse = " | "))
+    if (length(small)) message("  groups with fewer than ", STRATEGY_MIN_N, " samples moved to OTHER: ", paste(small, collapse = ", "))
+  }
+  s <- factor(s, levels = names(sort(table(s), decreasing = TRUE)))
+  if ("AMPLICON" %in% levels(s)) s <- relevel(s, "AMPLICON")                                    # amplicon is the reference (the most frequent in MicrobeAtlas)
+  s
 }
 strategy_rhs <- function(f) if (nlevels(droplevels(factor(f))) > 1) "+ strategy" else ""
 strategy_pair <- function(a, b) { a <- as.character(a); b <- as.character(b); ifelse(a <= b, paste(a, b, sep = " x "), paste(b, a, sep = " x ")) }
@@ -323,7 +351,8 @@ env <- env[!duplicated(env$.env_id), ]
 raw <- dplyr::left_join(raw, env, by = setNames(".env_id", CFG$alpha_id))
 message(sprintf("Elevation joined for %d / %d rows", sum(is.finite(raw$.elev_m)), nrow(raw)))
 raw$.strategy <- as.character(strategy_of(raw))
-strategy_table(raw$Alpine, raw$.strategy, "all samples of the table")
+raw$.group3 <- group3_of(raw)                                               # Lowland / Perialpine / Alpine
+strategy_table(raw$.group3, raw$.strategy, "all samples of the table")
 
 
 
@@ -332,7 +361,7 @@ if (RUN_ALPHA) {
 
 d <- raw %>%
   mutate(
-    Alpine      = factor(Alpine, levels = c("Lowland", "Alpine")),
+    Alpine      = .group3,
     lon = Longitude, lat = Latitude,
     glat        = if (CFG$abs_lat) abs(Latitude) else Latitude,
     elevation   = .elev_m / 1000,                         # km
@@ -370,13 +399,13 @@ axes_txt <- switch(CFG$gradient_axes, raw = "elevation and latitude",
 # thinned to one random sample per location (thin_alpine / thin_lowland), which makes the random effect cheaper.
 set.seed(7); n0 <- nrow(d); keep_rows <- rep(TRUE, nrow(d))
 for (g in levels(d$Alpine)) {
-  if (isTRUE(if (g == "Alpine") CFG$thin_alpine else CFG$thin_lowland)) {
+  if (isTRUE(switch(g, Alpine = CFG$thin_alpine, Perialpine = CFG$thin_perialpine, CFG$thin_lowland))) {
     ix <- which(d$Alpine == g); keep_rows[ix] <- FALSE
     keep_rows[ix[thin_sites(d$lat[ix], d$lon[ix], CFG$thin_m)]] <- TRUE
   }
 }
 d <- d[keep_rows, ]
-d$strategy <- strategy_of(data.frame(strategy = d$.strategy)); str_ref <- levels(d$strategy)[1]      # factor, most frequent level first (= the reference)
+d$strategy <- strategy_of(data.frame(strategy = d$.strategy), quiet = TRUE); str_ref <- levels(d$strategy)[1]      # factor, most frequent level first (= the reference)
 strategy_table(d$Alpine, d$strategy, "samples of the alpha models")
 use_re <- isTRUE(CFG$cluster_re)
 re_rhs <- ""; re_labels <- character(0)
@@ -400,10 +429,10 @@ if (use_re) {
                   paste(sprintf("%s (%.1f%%)", names(head(big, 3)), 100 * as.integer(head(big, 3)) / nrow(d)), collapse = ", ")))
 } else d$re_cluster <- factor(rep("none", nrow(d)))
 excl_for <- function(m) intersect(c("s(lat,lon)", re_labels), vapply(m$smooth, function(s) s$label, ""))   # no spatial term, no cluster effect
-message(sprintf("%d samples in the models (of %d): alpine %d, lowland %d (thinning: alpine %s, lowland %s)",
-                nrow(d), n0, sum(d$Alpine == "Alpine"), sum(d$Alpine == "Lowland"), isTRUE(CFG$thin_alpine), isTRUE(CFG$thin_lowland)))
-how_txt <- function(g) if (isTRUE(if (g == "Alpine") CFG$thin_alpine else CFG$thin_lowland)) sprintf("%s samples thinned to at most one per %g m", tolower(g), CFG$thin_m) else sprintf("all %s samples", tolower(g))
-alpha_txt <- sprintf("A, B use %s and %s, %s, and a spherical spline for the regional trend.", how_txt("Alpine"), how_txt("Lowland"),
+message(sprintf("%d samples in the models (of %d): %s (thinning: alpine %s, perialpine %s, lowland %s)",
+                nrow(d), n0, paste(sprintf("%s %d", levels(d$Alpine), as.integer(table(d$Alpine))), collapse = ", "), isTRUE(CFG$thin_alpine), isTRUE(CFG$thin_perialpine), isTRUE(CFG$thin_lowland)))
+how_txt <- function(g) if (isTRUE(switch(g, Alpine = CFG$thin_alpine, Perialpine = CFG$thin_perialpine, CFG$thin_lowland))) sprintf("%s samples thinned to at most one per %g m", tolower(g), CFG$thin_m) else sprintf("all %s samples", tolower(g))
+alpha_txt <- sprintf("A, B use %s, %s, and a spherical spline for the regional trend.", paste(vapply(rev(levels(d$Alpine)), how_txt, ""), collapse = ", "),
                      if (use_re) sprintf("one random intercept per cluster (samples of one BioProject or within %g m of each other are linked)", CFG$thin_m) else "no cluster random effect")
 
 # Pielou J must be strictly in (0, 1) for beta regression (squeeze only if needed)
@@ -417,7 +446,8 @@ if (any(d$unmapped <= 0 | d$unmapped >= 1)) {
   n <- nrow(d); d$unmapped <- (d$unmapped * (n - 1) + 0.5) / n
   message("Unmapped proportion contained 0/1 values: applied the Smithson-Verkuilen squeeze.")
 }
-d$AlpineO <- factor(d$Alpine, levels = c("Lowland", "Alpine"), ordered = TRUE)   # for difference smooths
+d$Alpine <- droplevels(d$Alpine); NONLOW <- setdiff(levels(d$Alpine), "Lowland")
+d$AlpineO <- factor(d$Alpine, levels = levels(d$Alpine), ordered = TRUE)   # for difference smooths: one per non-lowland group
 print(table(alpine = d$Alpine))
 write.csv(select(d, any_of(c(CFG$alpha_id, "Alpine", "lon", "lat", "glat", "elevation", "reads",
                               "richness", "shannon", "pielou", "unmapped_prop", "unmapped"))),
@@ -611,8 +641,9 @@ diff_tests <- bind_rows(smooths) %>%
          response = factor(resp_lab[response], levels = resp_lab))
 write.csv(diff_tests, out_a("group_difference_tests.csv"), row.names = FALSE)
 ann <- diff_tests %>% filter(spec == "net") %>%
-  mutate(label = sprintf("Alpine vs lowland shape: %s (p %s)", stars(p.value),
-                         ifelse(p.value < 0.001, "< 0.001", sprintf("= %.3f", p.value))))
+  mutate(grp = ifelse(grepl("AlpineOPerialpine", term, fixed = TRUE), "Perialpine", "Alpine")) %>%
+  arrange(response, gradient, desc(grp)) %>% group_by(response, gradient) %>%
+  summarise(label = paste(sprintf("%s vs lowland shape: %s (p %s)", grp, stars(p.value), ifelse(p.value < 0.001, "< 0.001", sprintf("= %.3f", p.value))), collapse = "\n"), .groups = "drop")
 
 # rug marks (a subsample, for drawing only)
 rug <- bind_rows(lapply(names(grad_lab), function(v)
@@ -638,7 +669,7 @@ g <- ggplot(pred, aes(x, fit, colour = Alpine)) +
   scale_linetype_manual(values = c("solid", "dashed"), name = NULL) +
   labs(x = NULL, y = NULL,
        subtitle = paste("GAM fits: solid = net of space (95% CI), dashed = no spatial term;",
-                        "p = test that the alpine gradient differs in shape from the lowland one (net model)")) +
+                        "p = test that the alpine (perialpine) gradient differs in shape from the lowland one (net model)")) +
   theme_bw(base_size = 12) +
   theme(strip.placement = "outside", strip.background = element_blank(),
         strip.text = element_text(face = "bold"), panel.grid.minor = element_blank(),
@@ -648,7 +679,7 @@ saveRDS(g, out_a("alpha_full_grid_plot.rds"))
 
 # Panel builder for the main figure: one gradient, the chosen alpha metrics as facets
 main_alpha_labels <- resp_lab[CFG$main_alpha_metrics]
-ann_short <- ann %>% mutate(label = sub("Alpine vs lowland shape: ", "", label))
+ann_short <- ann %>% mutate(label = gsub(" \\(p [^)]*\\)", "", gsub("Perialpine vs lowland shape: ", "P: ", gsub("Alpine vs lowland shape: ", "A: ", label))))
 alpha_panel <- function(gr_label, tag, resp_keep = main_alpha_labels) {
   pr <- pred[pred$gradient == gr_label & pred$response %in% resp_keep, ]
   pr$response <- droplevels(pr$response)
@@ -676,8 +707,8 @@ assemble_fig(file.path(out_folder, "figS2_unmapped_gradients.png"), list(list(pS
              get_legend(pS2A),
              paste("Supplementary Figure 2. Proportion of reads that could not be mapped to the reference OTUs along",
                    "elevation (A) and latitude (B), alpine vs lowland. Beta-regression GAM partial effects adjusted for",
-                   "sequencing depth and sequencing strategy; solid = net of space (95% CI), dashed = no spatial term; stars = test that the alpine",
-                   "gradient differs in shape from the lowland one (net model; *** p < 0.001, ** p < 0.01, * p < 0.05, ns)."),
+                   "sequencing depth and sequencing strategy; solid = net of space (95% CI), dashed = no spatial term; stars = test that the alpine (A)",
+                   "or perialpine (P) gradient differs in shape from the lowland one (net model; *** p < 0.001, ** p < 0.01, * p < 0.05, ns)."),
              10, 4.8)
 
 ## ---- A5. Supplementary Figure 3: spatial surfaces of the unmapped proportion ----------------------------
@@ -764,7 +795,7 @@ if (RUN_BETA) {
 meta <- raw %>%
   transmute(
     id        = .data[[CFG$biom_id]],
-    Alpine    = factor(Alpine, levels = c("Lowland", "Alpine")),
+    Alpine    = .group3,
     lon       = Longitude, lat = Latitude,
     elevation = .elev_m / 1000,                                     # km
     log10_reads = log10(alpha_total_n_reads),
@@ -810,16 +841,20 @@ sel <- lapply(seq_len(CFG$n_rep), function(r) {
   set.seed(100 + r)
   a <- alp[sample.int(nrow(alp)), ]; a <- a[!duplicated(a$cl), ]                 # one random sample per cluster
   if (nrow(a) > CFG$n_alpine_max) a <- a[sample.int(nrow(a), CFG$n_alpine_max), ]
-  pool <- if (use_sets) meta[meta$Alpine == "Lowland" & meta[[rep_cols[r]]] %in% "yes", ] else meta[meta$Alpine == "Lowland", ]
-  if (!use_sets) pool <- pool[sample.int(nrow(pool), min(nrow(pool), 20L * nrow(a))), ]     # a manageable random draw before thinning
-  pool <- pool[thin_sites(pool$lat, pool$lon, CFG$thin_m), ]
-  n_use <- min(nrow(a), nrow(pool))                                               # the same number in both groups
+  pool_of <- function(g) {                                                        # the lowland / perialpine samples of replicate r, thinned
+    pool <- if (use_sets) meta[meta$Alpine == g & meta[[rep_cols[r]]] %in% "yes", ] else meta[meta$Alpine == g, ]
+    if (!use_sets && nrow(pool)) pool <- pool[sample.int(nrow(pool), min(nrow(pool), 20L * nrow(a))), ]     # a manageable random draw before thinning
+    if (nrow(pool)) pool[thin_sites(pool$lat, pool$lon, CFG$thin_m), ] else pool
+  }
+  pool <- pool_of("Lowland"); peri <- pool_of("Perialpine")
+  n_use <- min(nrow(a), nrow(pool))                                               # the same number of alpine and lowland samples
   if (n_use < nrow(a)) a <- a[sample.int(nrow(a), n_use), ]
-  bind_rows(a, pool[even_order(pool$lat, pool$lon)[seq_len(n_use)], ])
+  n_peri <- min(n_use, nrow(peri))                                                # as many perialpine samples, if there are enough
+  bind_rows(a, pool[even_order(pool$lat, pool$lon)[seq_len(n_use)], ], if (n_peri > 0) peri[even_order(peri$lat, peri$lon)[seq_len(n_peri)], ])
 })
 cells_of <- function(x) length(unique(paste(floor(x$lat / CFG$even_cell_deg), floor(x$lon / CFG$even_cell_deg))))
 samples_per_rep <- bind_rows(lapply(seq_along(sel), function(r) {
-  x <- sel[[r]]; data.frame(replicate = r, alpine = sum(x$Alpine == "Alpine"), non_alpine = sum(x$Alpine == "Lowland"),
+  x <- sel[[r]]; data.frame(replicate = r, alpine = sum(x$Alpine == "Alpine"), non_alpine = sum(x$Alpine == "Lowland"), perialpine = sum(x$Alpine == "Perialpine"),
                             alpine_clusters = length(unique(x$cl[x$Alpine == "Alpine"])),
                             cells_alpine = cells_of(x[x$Alpine == "Alpine", ]), cells_non_alpine = cells_of(x[x$Alpine == "Lowland", ]))
 }))
@@ -828,6 +863,7 @@ message(sprintf("Every replicate: %s alpine samples (one per cluster) and %s non
                 if (min(samples_per_rep$alpine) == max(samples_per_rep$alpine)) format(samples_per_rep$alpine[1], big.mark = ",") else sprintf("%d-%d", min(samples_per_rep$alpine), max(samples_per_rep$alpine)),
                 if (min(samples_per_rep$non_alpine) == max(samples_per_rep$non_alpine)) format(samples_per_rep$non_alpine[1], big.mark = ",") else sprintf("%d-%d", min(samples_per_rep$non_alpine), max(samples_per_rep$non_alpine)),
                 round(median(samples_per_rep$cells_non_alpine)), CFG$even_cell_deg, round(median(samples_per_rep$cells_alpine))))
+message(sprintf("  ... and %s perialpine samples (from the same replicate draws)", paste(unique(range(samples_per_rep$perialpine)), collapse = "-")))
 stopifnot(all(samples_per_rep$alpine == samples_per_rep$non_alpine))              # the groups really are the same size
 stopifnot(all(vapply(sel, function(x) !any(duplicated(x$cl[x$Alpine == "Alpine"])), TRUE)))   # one alpine sample per cluster
 all_ids <- unique(unlist(lapply(sel, `[[`, "id")))
@@ -916,11 +952,12 @@ make_pairs <- function(r) {
     data.frame(i = a[pick], j = b[pick], nat_delev = median(e), nat_geo = median(d))
   }
   # n_pairs for EACH pair type: within non-alpine (lowland), within alpine, between (the first sample of a between pair is the alpine one)
-  iL <- which(S$Alpine == "Lowland"); iA <- which(S$Alpine == "Alpine")
+  iL <- which(S$Alpine == "Lowland"); iA <- which(S$Alpine == "Alpine"); iP <- which(S$Alpine == "Perialpine")
   one <- function(d, type) if (is.null(d) || !nrow(d)) NULL else data.frame(type = type, i = d$i, j = d$j, nat_delev = d$nat_delev, nat_geo = d$nat_geo)
-  pairs <- bind_rows(one(if (length(iL) > 1) draw_pairs(iL, iL, TRUE), beta_types[1]),
-                     one(if (length(iA) > 1) draw_pairs(iA, iA, TRUE), beta_types[2]),
-                     one(if (length(iA) > 0 && length(iL) > 0) draw_pairs(iA, iL, FALSE), beta_types[3]))
+  within  <- function(ix, type) one(if (length(ix) > 1) draw_pairs(ix, ix, TRUE), type)
+  between <- function(i1, i2, type) one(if (length(i1) > 0 && length(i2) > 0) draw_pairs(i1, i2, FALSE), type)   # the first sample is of the first group
+  pairs <- bind_rows(within(iL, "Within lowland"), within(iP, "Within perialpine"), within(iA, "Within alpine"),
+                     between(iA, iL, "Alpine vs lowland"), between(iP, iL, "Perialpine vs lowland"), between(iA, iP, "Alpine vs perialpine"))
   if (nrow(pairs) == 0) return(NULL)
 
   # Distances for the drawn pairs only (sparse, vectorised over pairs):
@@ -1020,14 +1057,16 @@ curve_nd <- function(tp, P, v) bind_rows(lapply(levels(P$type), function(ty) {
   nd$.x <- x; nd
 }))
 
-# difference in slope between pair types: within alpine minus within lowland, alpine vs lowland minus within lowland, and minus within alpine
-type_compare <- list(c(2, 1), c(3, 1), c(3, 2))                 # indices into beta_types: first minus second
+# differences in slope between pair types (first minus second): every type against within lowland, and the alpine types against within alpine
+type_compare <- list(c("Within perialpine", "Within lowland"), c("Within alpine", "Within lowland"), c("Alpine vs lowland", "Within lowland"),
+                     c("Perialpine vs lowland", "Within lowland"), c("Alpine vs perialpine", "Within lowland"), c("Within alpine", "Within perialpine"),
+                     c("Alpine vs lowland", "Within alpine"))
 
 # ---- all replicates: the random pairs and their dissimilarities. Saved (beta/pairs_all.rds) and reused on a rerun if the
 # settings and the drawn samples are the same, so a problem in the models does not cost the distance computation again.
 pairs_key <- list(dist_breaks = CFG$dist_breaks_km, elev_breaks = CFG$elev_breaks_km, n_rep = CFG$n_rep, n_alpine_max = CFG$n_alpine_max,
                   n_pairs = CFG$n_pairs, rare_depth = CFG$rare_depth, n_ids = length(all_ids), ids_chars = sum(nchar(all_ids)), use_sets = use_sets,
-                  thin_m = CFG$thin_m, even_cell_deg = CFG$even_cell_deg, test = TEST_MODE, design = "one-per-cluster-v3-strategy")
+                  thin_m = CFG$thin_m, even_cell_deg = CFG$even_cell_deg, test = TEST_MODE, design = "one-per-cluster-v4-perialpine")
 pairs_file <- out_b("pairs_all.rds")
 P_all <- NULL
 if (REUSE_FITS && file.exists(pairs_file)) {
@@ -1102,10 +1141,10 @@ slope_con <- bind_rows(lapply(fits, function(ft) {
   b <- coef(ft$m); nm <- names(b); V <- ft$V
   vars <- unique(sub("^.*:", "", nm[grepl(":", nm)]))
   bind_rows(lapply(type_compare, function(cp) bind_rows(lapply(vars, function(vr) {
-    i1 <- paste0("type", beta_types[cp[1]], ":", vr); i2 <- paste0("type", beta_types[cp[2]], ":", vr)
+    i1 <- paste0("type", cp[1], ":", vr); i2 <- paste0("type", cp[2], ":", vr)
     if (!all(c(i1, i2) %in% nm)) return(NULL)
     v <- setNames(numeric(length(nm)), nm); v[i1] <- 1; v[i2] <- -1
-    cbind(metric = ft$metric, model = ft$kind, variable = vr, g1 = beta_types[cp[1]], g2 = beta_types[cp[2]], tfun(sum(v * b), sqrt(drop(t(v) %*% V %*% v))), row.names = NULL)
+    cbind(metric = ft$metric, model = ft$kind, variable = vr, g1 = cp[1], g2 = cp[2], tfun(sum(v * b), sqrt(drop(t(v) %*% V %*% v))), row.names = NULL)
   }))))
 }))
 write.csv(slope_con, out_b("linear_effect_type_contrasts.csv"), row.names = FALSE)    # differences between the slopes of two pair types
@@ -1135,7 +1174,7 @@ y_breaks <- function(l) { b <- scales::extended_breaks()(l); b[b <= 1 + 1e-9] } 
 y_scale  <- scale_y_continuous(expand = expansion(mult = c(0.03, 0.06)), breaks = y_breaks)
 thin_txt <- sprintf("Each replicate: one random alpine sample per cluster (BioProject / location) and the same number of non-alpine samples, evenly spread over latitude / longitude and at most one per %g m", CFG$thin_m)
 pts_note <- if (CFG$beta_points_max > 0) sprintf("points = a random subset of %s pairs (the y axis is zoomed on the bulk of the pairs: the few with a much lower dissimilarity are not drawn and ribbons are clipped at the lower edge, but all pairs are in the models)", format(CFG$beta_points_max, big.mark = ",")) else "pairs not drawn"
-rob_txt <- "ordinary linear regression on the pairs of all replicates (fixed effects: pair type, differences in sequencing depth and unmapped proportion, and the pair of sequencing strategies; lines for pairs of the most frequent pair of strategies; lines = regression, ribbons = 95% interval, standard errors cluster-robust for pair data: pairs sharing a cluster are dependent), open circles = observed dissimilarity adjusted to the typical values of the other variables (mean in 8 bins of the x variable); stars = tests of the slope of each pair type and of the differences between two slopes (L = within lowland, A = within alpine, X = alpine vs lowland; *** p < 0.001, ** p < 0.01, * p < 0.05, ns; not adjusted for multiple tests)"
+rob_txt <- "ordinary linear regression on the pairs of all replicates (fixed effects: pair type, differences in sequencing depth and unmapped proportion, and the pair of sequencing strategies; lines for pairs of the most frequent pair of strategies; lines = regression, ribbons = 95% interval, standard errors cluster-robust for pair data: pairs sharing a cluster are dependent), open circles = observed dissimilarity adjusted to the typical values of the other variables (mean in 8 bins of the x variable); stars = tests of the slope of each pair type and of the differences between two slopes (L = within lowland, P = within perialpine, A = within alpine, AL = alpine vs lowland; *** p < 0.001, ** p < 0.01, * p < 0.05, ns; not adjusted for multiple tests)"
 lab_beta <- function(d) {
   d$metric   <- factor(beta_metrics[d$metric], levels = beta_metrics)
   d$variable <- factor(beta_vars[d$variable], levels = beta_vars)
@@ -1143,7 +1182,7 @@ lab_beta <- function(d) {
 }
 type_scales <- list(scale_colour_manual(values = CFG$cols_beta, name = NULL), scale_fill_manual(values = CFG$cols_beta, guide = "none"),
                     guides(colour = guide_legend(override.aes = list(size = 2.5, alpha = 1, linewidth = 1.2, linetype = "solid"))))
-fac_type <- function(d) { d$type <- factor(d$type, levels = beta_types); d }
+fac_type <- function(d) { d <- d[as.character(d$type) %in% CFG$beta_types_plot, , drop = FALSE]; d$type <- factor(d$type, levels = intersect(beta_types, CFG$beta_types_plot)); d }   # the drawn types only
 # random subset of the pairs for drawing (all pairs are in the models)
 pair_points <- function(vars, metrics, max_n) {
   ob <- bind_rows(lapply(metrics, function(mt) bind_rows(lapply(vars, function(v)
@@ -1158,7 +1197,8 @@ beta_annot <- function(metric, v) {
   s <- slope_tab[slope_tab$metric == metric & slope_tab$model == kind & slope_tab$variable == v, ]
   d <- slope_con[slope_con$metric == metric & slope_con$model == kind & slope_con$variable == v, ]
   if (!nrow(s)) return("")
-  fac <- if (v == "d_lat") 10 else 1; ts <- c("Within lowland" = "L", "Within alpine" = "A", "Alpine vs lowland" = "X")
+  fac <- if (v == "d_lat") 10 else 1; ts <- type_abbr
+  s <- s[s$group %in% CFG$beta_types_plot, ]; d <- d[d$g1 %in% CFG$beta_types_plot & d$g2 %in% CFG$beta_types_plot, ]
   paste(paste0("Slope per ", if (v == "d_lat") "10 degrees" else "km", ":  ", paste(sprintf("%s %+.3f %s", ts[s$group], fac * s$estimate, stars(s$p)), collapse = "   ")),
         if (nrow(d)) paste0("Differences:  ", paste(sprintf("%s-%s %+.3f %s", ts[d$g1], ts[d$g2], fac * d$estimate, stars(d$p)), collapse = "   ")), sep = "\n")
 }
@@ -1205,7 +1245,7 @@ pS1A <- beta_overall_panel("jaccard", "d_elev", "A", "accounting for geographic 
 pS1B <- beta_overall_panel("jaccard", "d_lat", "B", "accounting for the elevation difference")
 if (!is.null(pS1A) && !is.null(pS1B)) {
   s1_caption <- paste("Supplementary Figure 1. Jaccard (rarefied presence/absence) dissimilarity between pairs of samples against the difference in elevation (A; accounting for geographic distance)",
-                      "and in latitude (B; accounting for the elevation difference); colour = pair type (within non-alpine, within alpine, between).", paste0(rob_txt, "."),
+                      "and in latitude (B; accounting for the elevation difference); colour = pair type (within lowland, within perialpine, within alpine, alpine vs lowland).", paste0(rob_txt, "."),
                       paste0(thin_txt, "."), paste0(pts_note, "."))
   assemble_fig(file.path(out_folder, "figS1_beta_jaccard.png"), list(list(pS1A, pS1B)), get_legend(pS1A), s1_caption, 14, 6.5)
 }
@@ -1226,7 +1266,7 @@ if (RUN_ALPHA && RUN_BETA) {
     "A, B: alpha diversity (observed OTUs, Shannon index, Pielou J) along elevation (A) and latitude (B); GAM partial effects",
     "adjusted for sequencing depth, unmapped proportion and sequencing strategy (curves: the most frequent strategy), solid = net of space (95% CI), dashed = no spatial term; stars = test that the alpine gradient differs in shape from the",
     "lowland one (net model; *** p < 0.001, ** p < 0.01, * p < 0.05, ns).",
-    "C: Bray-Curtis dissimilarity between pairs of samples (colour = pair type: within non-alpine, within alpine, between alpine and non-alpine)",
+    "C: Bray-Curtis dissimilarity between pairs of samples (colour = pair type: within lowland, within perialpine (non-alpine samples within 20 km of an alpine area), within alpine, alpine vs lowland; all six pair types, also perialpine vs lowland and alpine vs perialpine, are in the tables)",
     "against the difference in elevation (left; accounting for geographic distance) and the difference in latitude (right; accounting for the elevation difference): one effect per pair type.",
     sprintf("%s; up to %d pairs per pair type and replicate (random within classes of geographic distance and elevation difference), %d replicates.", thin_txt, CFG$n_pairs, CFG$n_rep),
     paste0("Effects: ", rob_txt, "."),

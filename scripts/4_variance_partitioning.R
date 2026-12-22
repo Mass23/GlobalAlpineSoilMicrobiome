@@ -4,7 +4,8 @@
 # ONE UNIT = ONE CLUSTER (cluster_id: samples of one BioProject or one place). In every random DRAW each cluster contributes ONE random sample:
 #   Alpine : one sample of every alpine cluster;
 #   Lowland: as many lowland clusters (from the lowland replicates rep_XX, spread evenly over 5-degree cells), one random sample each;
-#   Both   : the two together.
+#   Perialpine (v2026-12-21): as many perialpine clusters (non-alpine, within 20 km of an alpine polygon; from the replicates rep_XX, spread evenly), one random sample each;
+#   Both   : alpine and lowland together.
 # The composition is that of the 90% OTUs (the BIOM given: by default the filtered 90% OTU table, which replaces the genus aggregation of the 97% OTUs: every read is in a 90% OTU,
 # none is lost for lack of a genus); OTUs of chloroplasts, mitochondria and eukaryotes removed (their lineage comes from the 97% OTUs they contain); OTUs present in too few samples /
 # clusters removed; relative abundances among the kept OTUs. tax_rank = "genus" (with the 97% table) gives the former genus composition.
@@ -58,7 +59,7 @@ out_folder    <- if (length(args) >= 4) as.character(args[4]) else file.path(res
 CFG <- list(
   sample_file = sample_table, env_file = env_table, biom_file = filtered_biom,
   id_table = "Sample_acc", id_env = "site", biom_id = "Accessions",
-  group_col = "perialpine_alpine", alpine_value = "Alpine", lowland_value = "Lowland", cluster_col = "cluster_id",
+  group_col = "perialpine_alpine", alpine_value = "Alpine", lowland_value = "Lowland", perialpine_value = "Perialpine", cluster_col = "cluster_id",
   rare_depth = 1000,            # samples with fewer (mapped) reads are dropped
   lowland_reps = 20,            # the lowland replicates (rep_01 ... ) whose samples form the lowland pool
   n_draws = 10,                 # random draws (one sample per cluster); the VP is averaged and the NMDS / envfit summarised over them
@@ -76,7 +77,7 @@ CFG <- list(
   min_samples = 5, min_clusters = 5,   # a taxon must be present in at least this many samples and clusters (of the analysed ones)
   nmds_trymax = 20, envfit_perm = 199, envfit_top_per_set = 6,
   cols = c(Climate = "#D55E00", Soil = "#8C6D31", Terrain = "#56B4E9", Technical = "#7B6FB0", Space = "#E69F00", Shared = "#9E9E9E",
-           Geography = "#E69F00", Alpine = "#2C5F9E", Lowland = "#7A9A7E", Both = "#222222")
+           Geography = "#E69F00", Alpine = "#2C5F9E", Perialpine = "#4FA3A5", Lowland = "#7A9A7E", Both = "#222222")
 )
 if (TEST_MODE) { out_folder <- paste0(out_folder, "_TEST"); CFG$n_draws <- 2; CFG$nmds_trymax <- 5; CFG$envfit_perm <- 49; CFG$lowland_reps <- 2 }
 dir.create(file.path(out_folder, "tables"), recursive = TRUE, showWarnings = FALSE)
@@ -251,13 +252,27 @@ tax_agg <- function(tax, rank, ids, fill = CFG$tax_fill) {                      
 # WGS (16S reads of shotgun metagenomes); samples without a run are UNKNOWN. The most frequent level is the reference: curves are drawn for it, and
 # alpine is compared with lowland at the same strategy. A model whose data hold a single level leaves the term out. For pairs of samples, the
 # pair of strategies (e.g. "AMPLICON x WGS") is the fixed effect.
-strategy_of <- function(tab) {
+# The run table holds the SRA library strategies (AMPLICON, WGS, RNA-SEQ, WGA, CLONE, EST, ...). They are grouped (STRATEGY_GROUPS; the column of the
+# table keeps the raw value): AMPLICON; WGS = shotgun DNA (WGS, WGA, WCS); RNA-SEQ = metatranscriptomes; everything else and UNKNOWN = OTHER. A group with
+# fewer than STRATEGY_MIN_N samples (of the table given) joins OTHER.
+STRATEGY_GROUPS <- c(AMPLICON = "AMPLICON", WGS = "WGS", WGA = "WGS", WCS = "WGS", "RNA-SEQ" = "RNA-SEQ")
+STRATEGY_MIN_N <- 30
+strategy_of <- function(tab, quiet = FALSE) {
   if (!"strategy" %in% names(tab)) {
     message("WARNING: the sample table has no column 'strategy' (written by microbeatlas_filter_data.R): the models are NOT adjusted for the sequencing strategy")
     return(factor(rep("UNKNOWN", nrow(tab))))
   }
-  s <- toupper(trimws(as.character(tab$strategy))); s[is.na(s) | !nzchar(s) | s == "NA"] <- "UNKNOWN"
-  factor(s, levels = names(sort(table(s), decreasing = TRUE)))
+  raw <- toupper(trimws(as.character(tab$strategy))); raw[is.na(raw) | !nzchar(raw) | raw == "NA"] <- "UNKNOWN"
+  s <- unname(STRATEGY_GROUPS[raw]); s[is.na(s)] <- "OTHER"
+  small <- setdiff(names(which(table(s) < STRATEGY_MIN_N)), "OTHER"); s[s %in% small] <- "OTHER"
+  if (!quiet && length(unique(raw)) > 1) {
+    tb <- table(raw, s); grp <- sort(unique(s))
+    message("Sequencing strategy groups (raw SRA strategy -> group, samples): ", paste(vapply(grp, function(g) sprintf("%s = %s", g, paste(sprintf("%s %d", rownames(tb)[tb[, g] > 0], tb[tb[, g] > 0, g]), collapse = ", ")), ""), collapse = " | "))
+    if (length(small)) message("  groups with fewer than ", STRATEGY_MIN_N, " samples moved to OTHER: ", paste(small, collapse = ", "))
+  }
+  s <- factor(s, levels = names(sort(table(s), decreasing = TRUE)))
+  if ("AMPLICON" %in% levels(s)) s <- relevel(s, "AMPLICON")                                    # amplicon is the reference (the most frequent in MicrobeAtlas)
+  s
 }
 strategy_rhs <- function(f) if (nlevels(droplevels(factor(f))) > 1) "+ strategy" else ""
 strategy_pair <- function(a, b) { a <- as.character(a); b <- as.character(b); ifelse(a <= b, paste(a, b, sep = " x "), paste(b, a, sep = " x ")) }
@@ -269,20 +284,22 @@ strategy_table <- function(group, strategy, what = "samples") {
 raw <- read.delim(CFG$sample_file, quote = "", comment.char = "", stringsAsFactors = FALSE, check.names = FALSE, fill = FALSE)
 need <- c(CFG$id_table, CFG$biom_id, CFG$group_col, CFG$cluster_col, "Latitude", "Longitude", "alpha_total_n_reads")
 miss <- setdiff(need, names(raw)); if (length(miss)) stop("Missing columns in ", CFG$sample_file, ": ", paste(miss, collapse = ", "))
-tab <- raw[raw[[CFG$group_col]] %in% c(CFG$alpine_value, CFG$lowland_value), ]
+tab <- raw[raw[[CFG$group_col]] %in% c(CFG$alpine_value, CFG$lowland_value, CFG$perialpine_value), ]
 tab <- tab[is.finite(tab$Latitude) & is.finite(tab$Longitude) & is.finite(tab$alpha_total_n_reads) & tab$alpha_total_n_reads >= CFG$rare_depth, ]
 env <- read.csv(CFG$env_file, check.names = FALSE, stringsAsFactors = FALSE); env <- env[!duplicated(env[[CFG$id_env]]), ]
 mm <- match(tab[[CFG$id_table]], env[[CFG$id_env]]); tab <- tab[!is.na(mm), ]; env <- env[mm[!is.na(mm)], , drop = FALSE]
-is_alp <- tab[[CFG$group_col]] == CFG$alpine_value
+is_alp <- tab[[CFG$group_col]] == CFG$alpine_value; is_peri <- tab[[CFG$group_col]] == CFG$perialpine_value
 strat_all <- strategy_of(tab)
 rep_cols <- head(sort(grep("^rep_[0-9]+$", names(env), value = TRUE)), CFG$lowland_reps)
-alp_ix <- which(is_alp); low_ix <- sort(unique(unlist(lapply(rep_cols, function(rc) which(!is_alp & yes(env[[rc]]))))))
-message(sprintf("%d alpine samples and %d lowland samples (the union of %d replicates) have environmental data", length(alp_ix), length(low_ix), length(rep_cols)))
+alp_ix <- which(is_alp); low_ix <- sort(unique(unlist(lapply(rep_cols, function(rc) which(!is_alp & !is_peri & yes(env[[rc]]))))))
+peri_ix <- sort(unique(unlist(lapply(rep_cols, function(rc) which(is_peri & yes(env[[rc]]))))))
+message(sprintf("%d alpine, %d perialpine and %d lowland samples (perialpine and lowland: the union of %d replicates) have environmental data", length(alp_ix), length(peri_ix), length(low_ix), length(rep_cols)))
 if (length(alp_ix) < 50) stop("fewer than 50 alpine samples with environmental data: check CFG$id_table / CFG$id_env")
 has_low <- length(low_ix) >= 50; if (!has_low) { low_ix <- integer(0); message("No lowland replicate with environmental data (columns rep_XX): alpine only") }
+has_peri <- length(peri_ix) >= 50; if (!has_peri) { peri_ix <- integer(0); message("Fewer than 50 perialpine samples with environmental data: no perialpine group") }
 
 message("Reading the BIOM: ", CFG$biom_file)
-use <- c(alp_ix, low_ix); biom <- rbiom::read_biom(CFG$biom_file); ids <- intersect(tab[[CFG$biom_id]][use], biom$samples); biom <- biom[ids]
+use <- c(alp_ix, low_ix, peri_ix); biom <- rbiom::read_biom(CFG$biom_file); ids <- intersect(tab[[CFG$biom_id]][use], biom$samples); biom <- biom[ids]
 X <- to_sparse(biom$counts); X <- X[rownames(X) != "Unmapped", , drop = FALSE]; rm(biom); invisible(gc())
 col_of <- match(tab[[CFG$biom_id]], colnames(X))
 tax <- NULL
@@ -297,6 +314,7 @@ if (!is.null(tax) && !is.null(CFG$tax_exclude) && nzchar(CFG$tax_exclude)) {    
 }
 tot <- Matrix::colSums(X); good <- !is.na(col_of) & tot[pmax(col_of, 1)] >= CFG$rare_depth
 alp_ix <- alp_ix[good[alp_ix]]; low_ix <- low_ix[good[low_ix]]; if (length(low_ix) < 50) { has_low <- FALSE; low_ix <- integer(0) }
+peri_ix <- peri_ix[good[peri_ix]]; if (length(peri_ix) < 50) { has_peri <- FALSE; peri_ix <- integer(0) }
 if (length(alp_ix) < 50) stop("fewer than 50 alpine samples with reads in the BIOM")
 Prel <- X %*% Matrix::Diagonal(x = 1 / tot); rm(X)
 if (!is.null(tax) && !is.null(CFG$tax_rank)) {                                                           # the OTUs aggregated to a taxonomic rank
@@ -306,7 +324,7 @@ if (!is.null(tax) && !is.null(CFG$tax_rank)) {                                  
   Prel <- ag$Agg %*% Prel; rm(ag)
 }
 unit_lab <- if (!is.null(tax) && !is.null(CFG$tax_rank)) paste0(CFG$tax_rank, " taxa") else if (!is.na(otu_lv)) paste0(otu_lv, "% OTUs") else "OTUs"
-an_ix <- sort(unique(c(alp_ix, low_ix))); cl_all <- cluster_ids(tab)
+an_ix <- sort(unique(c(alp_ix, low_ix, peri_ix))); cl_all <- cluster_ids(tab)
 Wind <- Matrix::sparseMatrix(i = seq_along(an_ix), j = match(cl_all[an_ix], sort(unique(cl_all[an_ix]))), x = 1, dims = c(length(an_ix), length(unique(cl_all[an_ix]))))
 Pan <- Prel[, col_of[an_ix], drop = FALSE] > 0; n_s <- Matrix::rowSums(Pan); n_c <- Matrix::rowSums((Pan %*% Wind) > 0)
 taxa <- which(n_s >= CFG$min_samples & n_c >= CFG$min_clusters)
@@ -323,13 +341,17 @@ if (isTRUE(CFG$use_technical) && all(c("unmapped_raw_counts", "total_raw_counts"
   tv <- cbind(log10_reads = log10(tab$alpha_total_n_reads[an_ix]), unmapped_share = tab$unmapped_raw_counts[an_ix] / tab$total_raw_counts[an_ix])
   for (j in 1:2) tv[!is.finite(tv[, j]), j] <- median(tv[is.finite(tv[, j]), j]); tech <- scale(tv)
 }
-strategy_table(ifelse(is_alp[an_ix], "Alpine", "Lowland"), strat_all[an_ix], "analysed samples")
+strategy_table(ifelse(is_alp[an_ix], "Alpine", ifelse(is_peri[an_ix], "Perialpine", "Lowland")), strat_all[an_ix], "analysed samples")
 use_strat <- nlevels(droplevels(strat_all[an_ix])) > 1
 set_of <- c(unlist(lapply(names(Zs), function(nm) setNames(rep(nm, ncol(Zs[[nm]])), colnames(Zs[[nm]])))), if (!is.null(tech)) setNames(rep("Technical", 2), colnames(tech)), if (use_strat) c(strategy = "Technical"), Latitude = "Geography", Longitude = "Geography")
 
 ## ---- 2. The random draws: one sample per cluster ------------------------------------------------------------------------------------------
 alp_cl <- split(alp_ix, cl_all[alp_ix]); n_u <- length(alp_cl); pick1 <- function(i) i[sample.int(length(i), 1)]
 draw_alpine <- function() unname(vapply(alp_cl, pick1, 1L))
+# as many clusters of a non-alpine pool as there are alpine clusters, spread evenly over 5-degree cells, one random sample each
+make_draw <- function(ix) { kcl <- split(ix, cl_all[ix]); cen_ <- data.frame(lat = vapply(kcl, function(i) mean(tab$Latitude[i]), 1), lon = vapply(kcl, function(i) mean(tab$Longitude[i]), 1)); cell_ <- paste(floor(cen_$lat / 5), floor(cen_$lon / 5))
+  list(n = length(kcl), draw = function() { o <- sample(nrow(cen_)); rk <- ave(seq_along(o), cell_[o], FUN = seq_along); ord <- o[order(rk, match(cell_[o], sample(unique(cell_[o]))))][seq_len(min(n_u, nrow(cen_)))]; unname(vapply(kcl[ord], pick1, 1L)) }) }
+if (has_peri) { peri_draw <- make_draw(peri_ix); message(sprintf("  + %d perialpine clusters (of %d) per draw", min(n_u, peri_draw$n), peri_draw$n)) }
 if (has_low) { low_cl <- split(low_ix, cl_all[low_ix]); cen <- data.frame(lat = vapply(low_cl, function(i) mean(tab$Latitude[i]), 1), lon = vapply(low_cl, function(i) mean(tab$Longitude[i]), 1)); cell <- paste(floor(cen$lat / 5), floor(cen$lon / 5))
   draw_lowland <- function() { o <- sample(nrow(cen)); rk <- ave(seq_along(o), cell[o], FUN = seq_along); ord <- o[order(rk, match(cell[o], sample(unique(cell[o]))))][seq_len(min(n_u, nrow(cen)))]; unname(vapply(low_cl[ord], pick1, 1L)) } }
 message(sprintf("Draws: %d; every draw: %d alpine clusters%s", CFG$n_draws, n_u, if (has_low) sprintf(" + %d lowland clusters (of %d), one random sample each", min(n_u, length(low_cl)), length(low_cl)) else ""))
@@ -361,7 +383,7 @@ nmds_run <- function(u) {
 }
 vp_all <- list(); ef_all <- list(); stress_all <- list(); shape_store <- list(); t0 <- Sys.time()
 for (r in seq_len(CFG$n_draws)) {
-  a <- draw_alpine(); ul <- list(Alpine = a); if (has_low) { l <- draw_lowland(); ul$Lowland <- l; ul$Both <- c(a, l) }
+  a <- draw_alpine(); ul <- list(Alpine = a); if (has_peri) ul$Perialpine <- peri_draw$draw(); if (has_low) { l <- draw_lowland(); ul$Lowland <- l; ul$Both <- c(a, l) }
   for (g in names(ul)) {
     u <- unit_data(ul[[g]]); v <- vp_run(u)
     if (r == 1 && g == "Alpine") {                                                                       # the check against vegan::varpart (all the environmental sets against space)
@@ -377,7 +399,7 @@ vp <- bind_rows(vp_all); ef <- bind_rows(ef_all); stress <- bind_rows(stress_all
 write.csv(vp, out_t("vp_fractions_by_draw.csv"), row.names = FALSE); write.csv(ef, out_t("envfit_by_draw.csv"), row.names = FALSE); write.csv(stress, out_t("nmds_stress.csv"), row.names = FALSE)
 
 ## ---- 4. Summaries ---------------------------------------------------------------------------------------------------------------------------
-grp_lev <- intersect(c("Alpine", "Lowland", "Both"), unique(vp$group))
+grp_lev <- intersect(c("Alpine", "Perialpine", "Lowland", "Both"), unique(vp$group))
 vp_sum <- vp %>% group_by(group, fraction, n_sets) %>% summarise(value = mean(value), .groups = "drop") %>% as.data.frame()
 tot_sum <- vp %>% group_by(group, draw) %>% summarise(total = first(total), .groups = "drop") %>% group_by(group) %>% summarise(R2 = mean(total), R2_lo = quantile(total, 0.025), R2_hi = quantile(total, 0.975), .groups = "drop") %>% as.data.frame()
 vp_sum$category <- ifelse(vp_sum$n_sets == 1, paste(vp_sum$fraction, "only"), "Shared (two or more sets)")
@@ -409,8 +431,8 @@ pB <- ggplot(eb, aes(r2m, variable, colour = group)) +
   geom_linerange(aes(xmin = lo, xmax = hi), position = position_dodge(width = 0.7), linewidth = 0.5, alpha = 0.7) + geom_point(aes(shape = signif), position = position_dodge(width = 0.7), size = 2.2, stroke = 0.8) +
   scale_colour_manual(values = CFG$cols[grp_lev], name = NULL) + scale_shape_manual(values = c(16, 1), name = NULL) + facet_grid(set ~ ., scales = "free_y", space = "free_y") +
   labs(tag = "B", x = "envfit r2 with the NMDS (median and 95% range over the draws)", y = NULL) + theme_fig + theme(legend.position = "bottom", strip.text.y = element_text(angle = 0))
-cap <- paste("Figure 4. What explains the composition of the soil microbiome across clusters? Units: clusters (studies / places), one random sample each, in", CFG$n_draws, "random draws; Alpine: the alpine clusters; Lowland: as many lowland clusters (from the lowland replicates, spread evenly over 5-degree cells); Both: the two together. The composition is that of the", unit_lab, "(chloroplast, mitochondria and eukaryote OTUs removed; present in at least", CFG$min_samples, "samples and", CFG$min_clusters, "clusters).",
-             "A: variation partitioning (adjusted R2, mean over the draws) of the Hellinger composition among the sets Climate (CHELSA), Soil (SoilGrids), Terrain (DEM), Technical (read depth, unmapped share and sequencing strategy AMPLICON / WGS) and Space (spherical spline); every environmental set is reduced to its first principal components. The bars show the share of the explained variation that belongs to every set alone and to two or more sets together (negative fractions as 0); the total adjusted R2 is above every bar.",
+cap <- paste("Figure 4. What explains the composition of the soil microbiome across clusters? Units: clusters (studies / places), one random sample each, in", CFG$n_draws, "random draws; Alpine: the alpine clusters; Perialpine and Lowland: as many perialpine (non-alpine, within 20 km of an alpine area) and lowland clusters (from the replicates, spread evenly over 5-degree cells); Both: alpine and lowland together. The composition is that of the", unit_lab, "(chloroplast, mitochondria and eukaryote OTUs removed; present in at least", CFG$min_samples, "samples and", CFG$min_clusters, "clusters).",
+             "A: variation partitioning (adjusted R2, mean over the draws) of the Hellinger composition among the sets Climate (CHELSA), Soil (SoilGrids), Terrain (DEM), Technical (read depth, unmapped share and sequencing strategy: amplicon, shotgun DNA, RNA-seq, other) and Space (spherical spline); every environmental set is reduced to its first principal components. The bars show the share of the explained variation that belongs to every set alone and to two or more sets together (negative fractions as 0); the total adjusted R2 is above every bar.",
              "B: NMDS (Bray-Curtis, 2 axes) of every draw and envfit of every variable: the r2 of the variable with the ordination (median and 95% range over the draws); the top", CFG$envfit_top_per_set, "variables of every set are shown, filled when the permutation p-value is below 0.05 in at least half of the draws (the sequencing strategy is a factor: its r2 is that of the strategy centroids). Environment and space are correlated: the shared fraction and the envfit r2 of correlated variables overlap.")
 cl_ <- strwrap(cap, 170); n_rows <- nrow(sel)
 png(file.path(out_folder, "fig4_variance_partitioning_envfit.png"), width = 14, height = max(8, 0.27 * n_rows + 3.5) + 0.17 * length(cl_), units = "in", res = 300)

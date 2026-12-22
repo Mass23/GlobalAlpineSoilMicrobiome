@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """
-Lowland replicates: random draws of lowland samples that are EVENLY SPACED in latitude / longitude, repeated n_rep times.
+Lowland replicates: random draws of lowland (and perialpine) samples that are EVENLY SPACED in latitude / longitude, repeated n_rep times.
+
+Three groups (v2026-12-21), from the column perialpine_alpine of the sample table (falls back to Alpine if absent):
+  Alpine      inside an alpine polygon: every alpine sample is in every replicate;
+  Perialpine  non-alpine, within 20 km of an alpine polygon: n_peri = round(peri-ratio x alpine samples) drawn per replicate, evenly as below;
+  Lowland     all other samples: n = round(ratio x alpine samples) drawn per replicate, evenly as below (perialpine samples are NOT candidates).
 
 Run     python3 define_lowland_sets.py <sample_table.tsv> <other_data.csv> <lowland_sets.csv>
                 [--seed 23] [--ratio 1.0] [--cell-deg 5] [--n-rep 20] [--thin-m 100]
-Reads   sample_table.tsv   tab-separated (no quoting); needs columns Sample_acc and Alpine ("Alpine" / "Lowland")
+Reads   sample_table.tsv   tab-separated (no quoting); needs columns Sample_acc and perialpine_alpine (Alpine / Perialpine / Lowland) or Alpine
         other_data.csv     one row per point; needs site, lat, lon, elevation_m (written by download_others.py)
 Writes  lowland_sets.csv   one row per SAMPLE (site): group, lat, lon, elevation_m, one yes/no column per replicate
                            (rep_01 ... rep_<n_rep>), n_rep_selected and subset_any
@@ -19,8 +24,8 @@ One replicate = every alpine sample + n lowland samples, n = round(ratio x numbe
     of one already drawn is skipped for the next one of its cell (thin-m 0 = only identical coordinates are skipped);
   * every replicate has its own seed-controlled random stream, so the replicates differ (a region with few samples gives the
     same samples in every replicate; a densely sampled one gives different ones) and the whole table is reproducible.
-All alpine samples are "yes" in every replicate. subset_any = alpine, or lowland in at least one replicate (this is the set of
-samples that the soil download fetches: the union of the replicates, see the summary for its size).
+All alpine samples are "yes" in every replicate. subset_any = alpine, or perialpine / lowland in at least one replicate (this is the set
+of samples that the soil download fetches: the union of the replicates, see the summary for its size).
 n_rep_selected = in how many replicates the sample was drawn (for an alpine sample: n_rep).
 """
 import argparse
@@ -87,8 +92,13 @@ def draw_even(df: pd.DataFrame, n: int, rng, cell_deg: float, thin_m: float) -> 
 
 
 def read_sites(sample_tsv: Path, other_csv: Path) -> pd.DataFrame:
-    tab = pd.read_csv(sample_tsv, sep="\t", quoting=csv.QUOTE_NONE, low_memory=False, usecols=["Sample_acc", "Alpine"])
-    group = tab.groupby("Sample_acc")["Alpine"].apply(lambda g: "Alpine" if (g == "Alpine").any() else "Lowland")
+    cols = pd.read_csv(sample_tsv, sep="\t", quoting=csv.QUOTE_NONE, nrows=0).columns
+    gcol = "perialpine_alpine" if "perialpine_alpine" in cols else "Alpine"
+    if gcol == "Alpine":
+        print("  note: no column perialpine_alpine in the sample table: two groups only (Alpine / Lowland)")
+    tab = pd.read_csv(sample_tsv, sep="\t", quoting=csv.QUOTE_NONE, low_memory=False, usecols=["Sample_acc", gcol])
+    group = tab.groupby("Sample_acc")[gcol].apply(
+        lambda g: "Alpine" if (g == "Alpine").any() else ("Perialpine" if (g == "Perialpine").any() else "Lowland"))
     sites = group.rename("group").rename_axis("site").reset_index()
     oth = pd.read_csv(other_csv, usecols=lambda c: c in {"site", "lat", "lon", "elevation_m"})
     missing = {"site", "lat", "lon", "elevation_m"} - set(oth.columns)
@@ -114,6 +124,7 @@ def main() -> int:
     ap.add_argument("sample_table"); ap.add_argument("other_data"); ap.add_argument("out")
     ap.add_argument("--seed", type=int, default=23)
     ap.add_argument("--ratio", type=float, default=1.0, help="lowland samples per alpine sample")
+    ap.add_argument("--peri-ratio", type=float, default=1.0, help="perialpine samples per alpine sample (at most all of them)")
     ap.add_argument("--cell-deg", type=float, default=5.0, help="lat/lon cell size of the even draws (degrees)")
     ap.add_argument("--n-rep", type=int, default=20, help="number of replicates")
     ap.add_argument("--thin-m", type=float, default=100.0, help="no two drawn lowland samples closer than this (metres); 0 = only identical coordinates")
@@ -122,23 +133,27 @@ def main() -> int:
     sites = read_sites(Path(a.sample_table), Path(a.other_data))
     alpine = sites[sites["group"] == "Alpine"]
     lowland = sites[(sites["group"] == "Lowland") & sites["lat"].notna() & sites["lon"].notna()].sort_values("site").reset_index(drop=True)
+    peri = sites[(sites["group"] == "Perialpine") & sites["lat"].notna() & sites["lon"].notna()].sort_values("site").reset_index(drop=True)
+    n_peri = int(round(a.peri_ratio * len(alpine)))
     if alpine.empty:
         raise ValueError("no alpine sample found")
     n = int(round(a.ratio * len(alpine)))
     print(f"{len(alpine)} alpine samples; {len(lowland)} lowland candidates; {a.n_rep} replicates of n = {n} lowland samples "
           f"(even over {a.cell_deg:g}-degree cells, at most one per {a.thin_m:g} m)")
-    lost = int(((sites["group"] == "Lowland") & (sites["lat"].isna() | sites["lon"].isna())).sum())
+    print(f"{len(peri)} perialpine candidates; {a.n_rep} replicates of n = {min(n_peri, len(peri))} perialpine samples (same rules)")
+    lost = int(((sites["group"] != "Alpine") & (sites["lat"].isna() | sites["lon"].isna())).sum())
     if lost:
-        print(f"  note: {lost} lowland sample(s) have no coordinates in {a.other_data} and are ignored")
+        print(f"  note: {lost} lowland / perialpine sample(s) have no coordinates in {a.other_data} and are ignored")
     if len(lowland) < n:
         print(f"  note: only {len(lowland)} lowland candidates: each replicate takes all of them that pass the distance rule")
 
     out = sites.copy()
-    draws = []
+    draws = []; draws_p = []
     for r in range(1, a.n_rep + 1):
         chosen = draw_even(lowland, n, np.random.default_rng([a.seed, 2, r]), a.cell_deg, a.thin_m)
-        draws.append(chosen)
-        out[f"rep_{r:02d}"] = np.where((out["group"] == "Alpine") | out["site"].isin(chosen), "yes", "no")
+        chosen_p = draw_even(peri, n_peri, np.random.default_rng([a.seed, 3, r]), a.cell_deg, a.thin_m) if len(peri) else set()
+        draws.append(chosen); draws_p.append(chosen_p)
+        out[f"rep_{r:02d}"] = np.where((out["group"] == "Alpine") | out["site"].isin(chosen) | out["site"].isin(chosen_p), "yes", "no")
     rep_cols = [f"rep_{r:02d}" for r in range(1, a.n_rep + 1)]
     out["n_rep_selected"] = (out[rep_cols] == "yes").sum(axis=1)
     out["subset_any"] = np.where((out["group"] == "Alpine") | (out["n_rep_selected"] > 0), "yes", "no")
@@ -152,19 +167,23 @@ def main() -> int:
     union = set().union(*draws) if draws else set()
     rows.append(summarise("lowland union of the replicates", lowland[lowland["site"].isin(union)], a.cell_deg))
     rows.append(summarise("all lowland candidates", lowland, a.cell_deg))
+    union_p = set().union(*draws_p) if draws_p else set()
+    if len(peri):
+        rows.append(summarise("perialpine rep_01", peri[peri["site"].isin(draws_p[0])], a.cell_deg))
+        rows.append(summarise("perialpine union of the replicates", peri[peri["site"].isin(union_p)], a.cell_deg))
+        rows.append(summarise("all perialpine candidates", peri, a.cell_deg))
     summary = pd.DataFrame(rows)
     summary.to_csv(Path(a.out).with_name("lowland_sets_summary.csv"), index=False)
 
     jac = [len(draws[i] & draws[j]) / max(len(draws[i] | draws[j]), 1) for i in range(len(draws)) for j in range(i + 1, len(draws))]
     in_all = len(set.intersection(*draws)) if draws else 0
     pd.set_option("display.width", 200)
-    print(summary.iloc[[0, 1, 2, len(rows) - 2, len(rows) - 1]].round(1).to_string(index=False))
+    print(summary.round(1).iloc[[i for i in range(len(rows)) if i < 3 or not summary["set"].iloc[i].startswith("lowland rep_")]].to_string(index=False))
     print(f"replicates: mean overlap between two replicates (Jaccard) {np.mean(jac):.2f}; union {len(union)} lowland samples; "
-          f"{in_all} lowland samples are in every replicate")
+          f"{in_all} lowland samples are in every replicate; perialpine union {len(union_p)} of {len(peri)} candidates")
     print(f"samples with soil data to fetch (alpine + union of the replicates): {int((out['subset_any'] == 'yes').sum())}")
     return 0
 
 
 if __name__ == "__main__":
     sys.exit(main())
-
