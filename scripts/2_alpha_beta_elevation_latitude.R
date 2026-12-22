@@ -332,7 +332,18 @@ strategy_table <- function(group, strategy, what = "samples") {
 read_sample_table <- function(path)
   read.delim(path, quote = "", comment.char = "", stringsAsFactors = FALSE, check.names = FALSE, fill = FALSE)
 
+# ---- MAIN vs SI (v2026-12-22): by default the main figures compare alpine with lowland and leave the perialpine samples out;
+# with the environment variable PERIALPINE=si (set by the Snakemake rules analysis_step_*_si) the three-group version is made for the SI.
+THREE_GROUPS <- identical(toupper(Sys.getenv("PERIALPINE", "main")), "SI")
+drop_perialpine <- function(tab) {
+  if (THREE_GROUPS || !"perialpine_alpine" %in% names(tab)) return(tab)
+  keep <- is.na(tab$perialpine_alpine) | tab$perialpine_alpine != "Perialpine"
+  message(sprintf("Main figure: alpine vs lowland, %d perialpine samples left out (PERIALPINE=si for the three-group SI version)", sum(!keep)))
+  tab[keep, , drop = FALSE]
+}
 raw <- read_sample_table(CFG$alpha_file)
+raw <- drop_perialpine(raw)
+if (!THREE_GROUPS) CFG$beta_types_plot <- intersect(CFG$beta_types_plot, c("Within lowland", "Within alpine", "Alpine vs lowland"))   # main figure: no perialpine types
 required <- c("Longitude", "Latitude", "Alpine", "alpha_total_n_reads",
               "alpha_n_otus", "alpha_shannon", "alpha_pielou", CFG$alpha_id,
               "unmapped_raw_counts", "total_raw_counts",
@@ -432,7 +443,7 @@ excl_for <- function(m) intersect(c("s(lat,lon)", re_labels), vapply(m$smooth, f
 message(sprintf("%d samples in the models (of %d): %s (thinning: alpine %s, perialpine %s, lowland %s)",
                 nrow(d), n0, paste(sprintf("%s %d", levels(d$Alpine), as.integer(table(d$Alpine))), collapse = ", "), isTRUE(CFG$thin_alpine), isTRUE(CFG$thin_perialpine), isTRUE(CFG$thin_lowland)))
 how_txt <- function(g) if (isTRUE(switch(g, Alpine = CFG$thin_alpine, Perialpine = CFG$thin_perialpine, CFG$thin_lowland))) sprintf("%s samples thinned to at most one per %g m", tolower(g), CFG$thin_m) else sprintf("all %s samples", tolower(g))
-alpha_txt <- sprintf("A, B use %s, %s, and a spherical spline for the regional trend.", paste(vapply(rev(levels(d$Alpine)), how_txt, ""), collapse = ", "),
+alpha_txt <- sprintf("A, B use %s, %s, and a spherical spline for the regional trend.", paste(vapply(rev(levels(droplevels(d$Alpine))), how_txt, ""), collapse = ", "),
                      if (use_re) sprintf("one random intercept per cluster (samples of one BioProject or within %g m of each other are linked)", CFG$thin_m) else "no cluster random effect")
 
 # Pielou J must be strictly in (0, 1) for beta regression (squeeze only if needed)
@@ -712,7 +723,7 @@ assemble_fig(file.path(out_folder, "figS2_unmapped_gradients.png"), list(list(pS
              paste("Supplementary Figure 2. Proportion of reads that could not be mapped to the reference OTUs along",
                    "elevation (A) and latitude (B), alpine vs lowland. Beta-regression GAM partial effects adjusted for",
                    "sequencing depth and sequencing strategy; solid = net of space (95% CI), dashed = no spatial term; stars = test that the alpine (A)",
-                   "or perialpine (P) gradient differs in shape from the lowland one (net model; *** p < 0.001, ** p < 0.01, * p < 0.05, ns)."),
+                   if (THREE_GROUPS) "or perialpine (P) gradient differs" else "gradient differs in shape from the lowland one (net model; *** p < 0.001, ** p < 0.01, * p < 0.05, ns)."),
              10, 4.8)
 
 ## ---- A5. Supplementary Figure 3: spatial surfaces of the unmapped proportion ----------------------------
@@ -1178,7 +1189,7 @@ y_breaks <- function(l) { b <- scales::extended_breaks()(l); b[b <= 1 + 1e-9] } 
 y_scale  <- scale_y_continuous(expand = expansion(mult = c(0.03, 0.06)), breaks = y_breaks)
 thin_txt <- sprintf("Each replicate: one random alpine sample per cluster (BioProject / location) and the same number of non-alpine samples, evenly spread over latitude / longitude and at most one per %g m", CFG$thin_m)
 pts_note <- if (CFG$beta_points_max > 0) sprintf("points = a random subset of %s pairs (the y axis is zoomed on the bulk of the pairs: the few with a much lower dissimilarity are not drawn and ribbons are clipped at the lower edge, but all pairs are in the models)", format(CFG$beta_points_max, big.mark = ",")) else "pairs not drawn"
-rob_txt <- "ordinary linear regression on the pairs of all replicates (fixed effects: pair type, differences in sequencing depth and unmapped proportion, and the pair of sequencing strategies; lines for pairs of the most frequent pair of strategies; lines = regression, ribbons = 95% interval, standard errors cluster-robust for pair data: pairs sharing a cluster are dependent), open circles = observed dissimilarity adjusted to the typical values of the other variables (mean in 8 bins of the x variable); stars = tests of the slope of each pair type and of the differences between two slopes (L = within lowland, P = within perialpine, A = within alpine, AL = alpine vs lowland; *** p < 0.001, ** p < 0.01, * p < 0.05, ns; not adjusted for multiple tests)"
+rob_txt <- paste0("ordinary linear regression on the pairs of all replicates (fixed effects: pair type, differences in sequencing depth and unmapped proportion, and the pair of sequencing strategies; lines for pairs of the most frequent pair of strategies; lines = regression, ribbons = 95% interval, standard errors cluster-robust for pair data: pairs sharing a cluster are dependent), open circles = observed dissimilarity adjusted to the typical values of the other variables (mean in 8 bins of the x variable); stars = tests of the slope of each pair type and of the differences between two slopes (", paste(sprintf("%s = %s", type_abbr[CFG$beta_types_plot], tolower(CFG$beta_types_plot)), collapse = ", "), "; *** p < 0.001, ** p < 0.01, * p < 0.05, ns; not adjusted for multiple tests)")
 lab_beta <- function(d) {
   d$metric   <- factor(beta_metrics[d$metric], levels = beta_metrics)
   d$variable <- factor(beta_vars[d$variable], levels = beta_vars)
@@ -1249,7 +1260,7 @@ pS1A <- beta_overall_panel("jaccard", "d_elev", "A", "accounting for geographic 
 pS1B <- beta_overall_panel("jaccard", "d_lat", "B", "accounting for the elevation difference")
 if (!is.null(pS1A) && !is.null(pS1B)) {
   s1_caption <- paste("Supplementary Figure 1. Jaccard (rarefied presence/absence) dissimilarity between pairs of samples against the difference in elevation (A; accounting for geographic distance)",
-                      "and in latitude (B; accounting for the elevation difference); colour = pair type (within lowland, within perialpine, within alpine, alpine vs lowland).", paste0(rob_txt, "."),
+                      "and in latitude (B; accounting for the elevation difference); colour = pair type (", paste(tolower(CFG$beta_types_plot), collapse = ", "), ").", paste0(rob_txt, "."),
                       paste0(thin_txt, "."), paste0(pts_note, "."))
   assemble_fig(file.path(out_folder, "figS1_beta_jaccard.png"), list(list(pS1A, pS1B)), get_legend(pS1A), s1_caption, 14, 6.5)
 }
@@ -1270,7 +1281,8 @@ if (RUN_ALPHA && RUN_BETA) {
     "A, B: alpha diversity (observed OTUs, Shannon index, Pielou J) along elevation (A) and latitude (B); GAM partial effects",
     "adjusted for sequencing depth, unmapped proportion and sequencing strategy (curves: the most frequent strategy), solid = net of space (95% CI), dashed = no spatial term; stars = test that the alpine gradient differs in shape from the",
     "lowland one (net model; *** p < 0.001, ** p < 0.01, * p < 0.05, ns).",
-    "C: Bray-Curtis dissimilarity between pairs of samples (colour = pair type: within lowland, within perialpine (non-alpine samples within 20 km of an alpine area), within alpine, alpine vs lowland; all six pair types, also perialpine vs lowland and alpine vs perialpine, are in the tables)",
+    if (THREE_GROUPS) "C: Bray-Curtis dissimilarity between pairs of samples (colour = pair type: within lowland, within perialpine (non-alpine samples within 20 km of an alpine area), within alpine, alpine vs lowland; all six pair types, also perialpine vs lowland and alpine vs perialpine, are in the tables)" else
+      "C: Bray-Curtis dissimilarity between pairs of samples (colour = pair type: within lowland (non-alpine samples more than 20 km from an alpine area), within alpine, alpine vs lowland)",
     "against the difference in elevation (left; accounting for geographic distance) and the difference in latitude (right; accounting for the elevation difference): one effect per pair type.",
     sprintf("%s; up to %d pairs per pair type and replicate (random within classes of geographic distance and elevation difference), %d replicates.", thin_txt, CFG$n_pairs, CFG$n_rep),
     paste0("Effects: ", rob_txt, "."),

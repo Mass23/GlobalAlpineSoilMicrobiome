@@ -246,7 +246,17 @@ strategy_table <- function(group, strategy, what = "samples") {
 }
 
 ## ---- 1. Data ------------------------------------------------------------------------------------------------------------------------------
+# ---- MAIN vs SI (v2026-12-22): by default the main figures compare alpine with lowland and leave the perialpine samples out;
+# with the environment variable PERIALPINE=si (set by the Snakemake rules analysis_step_*_si) the three-group version is made for the SI.
+THREE_GROUPS <- identical(toupper(Sys.getenv("PERIALPINE", "main")), "SI")
+drop_perialpine <- function(tab) {
+  if (THREE_GROUPS || !"perialpine_alpine" %in% names(tab)) return(tab)
+  keep <- is.na(tab$perialpine_alpine) | tab$perialpine_alpine != "Perialpine"
+  message(sprintf("Main figure: alpine vs lowland, %d perialpine samples left out (PERIALPINE=si for the three-group SI version)", sum(!keep)))
+  tab[keep, , drop = FALSE]
+}
 raw <- read.delim(CFG$sample_file, quote = "", comment.char = "", stringsAsFactors = FALSE, check.names = FALSE, fill = FALSE)
+raw <- drop_perialpine(raw)
 need <- c(CFG$id_table, CFG$biom_id, CFG$group_col, CFG$cluster_col, "Latitude", "Longitude", "alpha_total_n_reads", "unmapped_raw_counts", "total_raw_counts")
 miss <- setdiff(need, names(raw)); if (length(miss)) stop("Missing columns in ", CFG$sample_file, ": ", paste(miss, collapse = ", "))
 tab <- raw[raw[[CFG$group_col]] %in% c(CFG$alpine_value, CFG$lowland_value, "Perialpine"), ]

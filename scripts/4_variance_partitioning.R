@@ -281,7 +281,17 @@ strategy_table <- function(group, strategy, what = "samples") {
 }
 
 ## ---- 1. Data ------------------------------------------------------------------------------------------------------------------------------
+# ---- MAIN vs SI (v2026-12-22): by default the main figures compare alpine with lowland and leave the perialpine samples out;
+# with the environment variable PERIALPINE=si (set by the Snakemake rules analysis_step_*_si) the three-group version is made for the SI.
+THREE_GROUPS <- identical(toupper(Sys.getenv("PERIALPINE", "main")), "SI")
+drop_perialpine <- function(tab) {
+  if (THREE_GROUPS || !"perialpine_alpine" %in% names(tab)) return(tab)
+  keep <- is.na(tab$perialpine_alpine) | tab$perialpine_alpine != "Perialpine"
+  message(sprintf("Main figure: alpine vs lowland, %d perialpine samples left out (PERIALPINE=si for the three-group SI version)", sum(!keep)))
+  tab[keep, , drop = FALSE]
+}
 raw <- read.delim(CFG$sample_file, quote = "", comment.char = "", stringsAsFactors = FALSE, check.names = FALSE, fill = FALSE)
+raw <- drop_perialpine(raw)
 need <- c(CFG$id_table, CFG$biom_id, CFG$group_col, CFG$cluster_col, "Latitude", "Longitude", "alpha_total_n_reads")
 miss <- setdiff(need, names(raw)); if (length(miss)) stop("Missing columns in ", CFG$sample_file, ": ", paste(miss, collapse = ", "))
 tab <- raw[raw[[CFG$group_col]] %in% c(CFG$alpine_value, CFG$lowland_value, CFG$perialpine_value), ]
@@ -431,7 +441,7 @@ pB <- ggplot(eb, aes(r2m, variable, colour = group)) +
   geom_linerange(aes(xmin = lo, xmax = hi), position = position_dodge(width = 0.7), linewidth = 0.5, alpha = 0.7) + geom_point(aes(shape = signif), position = position_dodge(width = 0.7), size = 2.2, stroke = 0.8) +
   scale_colour_manual(values = CFG$cols[grp_lev], name = NULL) + scale_shape_manual(values = c(16, 1), name = NULL) + facet_grid(set ~ ., scales = "free_y", space = "free_y") +
   labs(tag = "B", x = "envfit r2 with the NMDS (median and 95% range over the draws)", y = NULL) + theme_fig + theme(legend.position = "bottom", strip.text.y = element_text(angle = 0))
-cap <- paste("Figure 4. What explains the composition of the soil microbiome across clusters? Units: clusters (studies / places), one random sample each, in", CFG$n_draws, "random draws; Alpine: the alpine clusters; Perialpine and Lowland: as many perialpine (non-alpine, within 20 km of an alpine area) and lowland clusters (from the replicates, spread evenly over 5-degree cells); Both: alpine and lowland together. The composition is that of the", unit_lab, "(chloroplast, mitochondria and eukaryote OTUs removed; present in at least", CFG$min_samples, "samples and", CFG$min_clusters, "clusters).",
+cap <- paste("Figure 4. What explains the composition of the soil microbiome across clusters? Units: clusters (studies / places), one random sample each, in", CFG$n_draws, "random draws; Alpine: the alpine clusters;", if (THREE_GROUPS) "Perialpine and Lowland: as many perialpine (non-alpine, within 20 km of an alpine area) and lowland clusters" else "Lowland: as many lowland clusters (non-alpine, more than 20 km from an alpine area)", "(from the replicates, spread evenly over 5-degree cells); Both: alpine and lowland together. The composition is that of the", unit_lab, "(chloroplast, mitochondria and eukaryote OTUs removed; present in at least", CFG$min_samples, "samples and", CFG$min_clusters, "clusters).",
              "A: variation partitioning (adjusted R2, mean over the draws) of the Hellinger composition among the sets Climate (CHELSA), Soil (SoilGrids), Terrain (DEM), Technical (read depth, unmapped share and sequencing strategy: amplicon, shotgun DNA, RNA-seq, other) and Space (spherical spline); every environmental set is reduced to its first principal components. The bars show the share of the explained variation that belongs to every set alone and to two or more sets together (negative fractions as 0); the total adjusted R2 is above every bar.",
              "B: NMDS (Bray-Curtis, 2 axes) of every draw and envfit of every variable: the r2 of the variable with the ordination (median and 95% range over the draws); the top", CFG$envfit_top_per_set, "variables of every set are shown, filled when the permutation p-value is below 0.05 in at least half of the draws (the sequencing strategy is a factor: its r2 is that of the strategy centroids). Environment and space are correlated: the shared fraction and the envfit r2 of correlated variables overlap.")
 cl_ <- strwrap(cap, 170); n_rows <- nrow(sel)

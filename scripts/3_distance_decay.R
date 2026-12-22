@@ -352,7 +352,18 @@ spt <- function(d) if ("s_pair" %in% names(d) && nlevels(droplevels(factor(d$s_p
 ## ---- 1. Data ------------------------------------------------------------------------------------------------------
 # The sample table is a TSV without quoting (its text fields contain commas): read it with quote = "" so that a stray double
 # quote cannot swallow the following lines; fill = FALSE makes a misaligned row an error.
+# ---- MAIN vs SI (v2026-12-22): by default the main figures compare alpine with lowland and leave the perialpine samples out;
+# with the environment variable PERIALPINE=si (set by the Snakemake rules analysis_step_*_si) the three-group version is made for the SI.
+THREE_GROUPS <- identical(toupper(Sys.getenv("PERIALPINE", "main")), "SI")
+drop_perialpine <- function(tab) {
+  if (THREE_GROUPS || !"perialpine_alpine" %in% names(tab)) return(tab)
+  keep <- is.na(tab$perialpine_alpine) | tab$perialpine_alpine != "Perialpine"
+  message(sprintf("Main figure: alpine vs lowland, %d perialpine samples left out (PERIALPINE=si for the three-group SI version)", sum(!keep)))
+  tab[keep, , drop = FALSE]
+}
 raw <- read.delim(CFG$sample_file, quote = "", comment.char = "", stringsAsFactors = FALSE, check.names = FALSE, fill = FALSE)
+raw <- drop_perialpine(raw)
+if (!THREE_GROUPS) CFG$groups <- setdiff(CFG$groups, "Perialpine")                     # main figure: two groups
 required <- c("Longitude", "Latitude", CFG$group_col, "cluster_id", "alpha_total_n_reads", "unmapped_raw_counts", "total_raw_counts", CFG$biom_id)
 miss <- setdiff(required, names(raw))
 if (length(miss)) stop("Missing columns in ", CFG$sample_file, ": ", paste(miss, collapse = ", "),
@@ -1078,7 +1089,7 @@ umap_cap <- sprintf("Text in C: the mean distance in the UMAP between two sample
 
 ## ---- 6. Figures -----------------------------------------------------------------------------------------------------------------
 x_scale <- scale_x_continuous(breaks = log10(c(1, 10, 100, 1000, 10000)), labels = c("1", "10", "100", "1,000", "10,000"))
-col_scales <- list(scale_colour_manual(values = CFG$cols, name = NULL, breaks = CFG$groups, labels = c(Lowland = "Lowland", Perialpine = "Perialpine", Alpine = "Alpine")),
+col_scales <- list(scale_colour_manual(values = CFG$cols, name = NULL, breaks = CFG$groups, labels = setNames(CFG$groups, CFG$groups)),
                    scale_fill_manual(values = CFG$cols, guide = "none"),
                    guides(colour = guide_legend(override.aes = list(size = 2.5, alpha = 1, linewidth = 1.2, linetype = "solid"))))
 set.seed(5)
@@ -1400,9 +1411,9 @@ if (!is.null(cell_stats) && length(reg_all) >= 3) {
   pD_leg <- leg_cell(pD)
 } else message("Range network: fewer than 3 ranges: panel D is left out")
 
-stat_txt <- paste("Statistics: one linear regression per metric on the pairs of all replicates with a group x distance interaction (distance centred at the reference distance); the stars are the tests of its terms (level at the reference distance and rise per 10-fold distance of A = alpine, P = perialpine, L = lowland; A-L = alpine minus lowland), with standard errors that are cluster-robust for pair data (pairs sharing a cluster are dependent; Aronow et al. 2015; the clusters are the independent units); *** p < 0.001, ** p < 0.01, * p < 0.05, ns; not adjusted for multiple tests. All coefficients: tables/model_coefficients.csv.")
+stat_txt <- paste("Statistics: one linear regression per metric on the pairs of all replicates with a group x distance interaction (distance centred at the reference distance); the stars are the tests of its terms (level at the reference distance and rise per 10-fold distance of A = alpine, ", if ("Perialpine" %in% CFG$groups) "P = perialpine, " else "", "L = lowland; A-L = alpine minus lowland), with standard errors that are cluster-robust for pair data (pairs sharing a cluster are dependent; Aronow et al. 2015; the clusters are the independent units); *** p < 0.001, ** p < 0.01, * p < 0.05, ns; not adjusted for multiple tests. All coefficients: tables/model_coefficients.csv.")
 caption <- paste(
-  paste0("Distance decay of community dissimilarity in alpine, ", if ("Perialpine" %in% CFG$groups) "perialpine (non-alpine samples within 20 km of an alpine area) " else "", "and lowland soils", if ("Perialpine" %in% CFG$groups) "" else " (samples within 20 km of an alpine area are not used)", ", "), "the ordination of the soils and the dissimilarity between mountain ranges.",
+  paste0("Distance decay of community dissimilarity in alpine", if ("Perialpine" %in% CFG$groups) ", perialpine (non-alpine samples within 20 km of an alpine area) " else " ", "and lowland soils", if ("Perialpine" %in% CFG$groups) "" else " (samples within 20 km of an alpine area are not used)", ", "), "the ordination of the soils and the dissimilarity between mountain ranges.",
   sprintf("A, B: Bray-Curtis and Jaccard dissimilarity between pairs of samples of the same group against geographic distance (one straight line per group%s). Lines = regression, ribbons = 95%% interval, open circles = observed dissimilarity adjusted to the median differences in sequencing depth and unmapped proportion and to the most frequent pair of sequencing strategies (mean of %d bins of distance with equal numbers of pairs, pooled over the replicates)%s.",
           if (CFG$df_dist > 1) sprintf("; natural spline with %d df", CFG$df_dist) else "", CFG$n_bins, if (isTRUE(CFG$rep_dots)) sprintf("; small dots = the same bin means in each of the %d replicates", CFG$n_rep) else ""),
   sprintf("Each of %d replicates: %d samples per group (one random sample per BioProject / location cluster, at least %g m apart, cut down evenly over %g-degree latitude / longitude cells) and up to %d pairs per group (random within classes of geographic distance); the pairs of all replicates are analysed together.", CFG$n_rep, n_main, CFG$thin_m, CFG$even_cell_deg, CFG$n_pairs),
@@ -1576,7 +1587,7 @@ forest <- function(mt, tag, ttl) {
 pS3 <- forest("bray", "C", "Bray-Curtis"); pS4 <- forest("jaccard", "D", "Jaccard (rarefied)")
 s6cap <- paste("Supplementary Figure 6. The overall dissimilarity of alpine and lowland soils, crude and adjusted.",
                sprintf("A: dissimilarity of the pairs of samples of each group (all replicates and distances; violin, box = quartiles, diamond = mean; %s pairs). B: the geographic distance of the same pairs (shaded: the range common to all groups): the groups do not cover the same distances, so the crude comparison in A mixes differences in the communities with differences in where the pairs are.", format(nrow(P0), big.mark = ",")),
-               "C, D: differences between the groups (A = alpine, P = perialpine, L = lowland) estimated by four linear regressions that add, one after the other, the differences in sequencing depth and unmapped proportion and the pair of sequencing strategies, the geographic distance (log10), and a distance slope per group (the main model of Figure 3, evaluated at the mean distance of the pairs in the common range); points = estimates, bars = 95% intervals, standard errors cluster-robust for pair data (pairs sharing a cluster are dependent; the clusters are the independent units); *** p < 0.001, ** p < 0.01, * p < 0.05, ns; not adjusted for multiple tests. A difference that shrinks towards 0 when distance is added reflects where the pairs are, not the communities.")
+               "C, D: differences between the groups (A = alpine, ", if ("Perialpine" %in% CFG$groups) "P = perialpine, " else "", "L = lowland) estimated by four linear regressions that add, one after the other, the differences in sequencing depth and unmapped proportion and the pair of sequencing strategies, the geographic distance (log10), and a distance slope per group (the main model of Figure 3, evaluated at the mean distance of the pairs in the common range); points = estimates, bars = 95% intervals, standard errors cluster-robust for pair data (pairs sharing a cluster are dependent; the clusters are the independent units); *** p < 0.001, ** p < 0.01, * p < 0.05, ns; not adjusted for multiple tests. A difference that shrinks towards 0 when distance is added reflects where the pairs are, not the communities.")
 assemble_fig(file.path(out_folder, "figS6_overall_dissimilarity.png"), list(list(pS1, pS2), list(pS3, pS4)), get_legend(pS3 + theme(legend.position = "top")), s6cap, width = 13, height = 11.5)
 
 message("Done. Outputs in ", out_folder)

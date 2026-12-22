@@ -150,7 +150,17 @@ GRP_LAB <- c(Alpine = "alpine", Perialpine = "perialpine")
 read_sample_table <- function(path)
   read.delim(path, quote = "", comment.char = "", stringsAsFactors = FALSE, check.names = FALSE, fill = FALSE)
 
+# ---- MAIN vs SI (v2026-12-22): by default the main figures compare alpine with lowland and leave the perialpine samples out;
+# with the environment variable PERIALPINE=si (set by the Snakemake rules analysis_step_*_si) the three-group version is made for the SI.
+THREE_GROUPS <- identical(toupper(Sys.getenv("PERIALPINE", "main")), "SI")
+drop_perialpine <- function(tab) {
+  if (THREE_GROUPS || !"perialpine_alpine" %in% names(tab)) return(tab)
+  keep <- is.na(tab$perialpine_alpine) | tab$perialpine_alpine != "Perialpine"
+  message(sprintf("Main figure: alpine vs lowland, %d perialpine samples left out (PERIALPINE=si for the three-group SI version)", sum(!keep)))
+  tab[keep, , drop = FALSE]
+}
 raw <- read_sample_table(CFG$alpha_file)
+raw <- drop_perialpine(raw)
 required <- c("Longitude", "Latitude", "Alpine", "alpha_total_n_reads", "alpha_n_otus",
               "alpha_shannon", "total_raw_counts", "unmapped_raw_counts")
 missing_cols <- setdiff(required, names(raw))

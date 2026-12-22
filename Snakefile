@@ -42,6 +42,13 @@ DONE_4 = f"{RESULTS}/4_variance_partitioning/.done"
 DONE_5 = f"{RESULTS}/5_family_differential_abundance/.done"
 DONE_6 = f"{RESULTS}/6_alpine_specialist_otus/.done"
 
+# Supplementary three-group versions (lowland / perialpine / alpine) of steps 1-5: the same scripts with PERIALPINE=si, written to a
+# subfolder perialpine_SI of the step's results. The main figures (above) compare alpine with lowland only (perialpine samples left out).
+SI_DIR = "perialpine_SI"
+def si_done(main_done):
+    return os.path.join(os.path.dirname(main_done), SI_DIR, ".done")
+DONE_SI = [si_done(d) for d in (DONE_1, DONE_2, DONE_3, DONE_4, DONE_5)]
+
 # The first rule is the default target of `snakemake`: everything
 rule all:
     input:
@@ -50,7 +57,8 @@ rule all:
         DONE_3,
         DONE_4,
         DONE_5,
-        DONE_6
+        DONE_6,
+        DONE_SI
 
 # Script 3: distance decay of community dissimilarity in alpine / peri-alpine / lowland samples. Needs perialpine_alpine and cluster_id (written
 # by prepare_microbeatlas_data) and the filtered BIOM; no climate / soil / terrain tables
@@ -381,3 +389,85 @@ rule download_earth_data:
             f"Wrote {output[0]}: "
             f"{len(merged)} rows, {len(merged.columns)} columns"
         )
+
+
+# ---- Supplementary three-group versions (PERIALPINE=si) -------------------------------------------------------------------------------
+rule analysis_step_1_si:
+    input:
+        table=SAMPLE_DATA_FILTERED
+    output:
+        si_done(DONE_1)
+    conda:
+        "envs/r_analyses/environment.yml"
+    params:
+        out_folder=os.path.dirname(si_done(DONE_1))
+    shell:
+        """
+        PERIALPINE=si Rscript scripts/1_alpha_overview.R {input.table} {params.out_folder}
+        """
+
+rule analysis_step_2_si:
+    input:
+        table=SAMPLE_DATA_FILTERED,
+        env=ALL_DATA_CSV,
+        biom=FILTERED_BIOM
+    output:
+        si_done(DONE_2)
+    conda:
+        "envs/r_analyses/environment.yml"
+    params:
+        out_folder=os.path.dirname(si_done(DONE_2))
+    shell:
+        """
+        PERIALPINE=si Rscript scripts/2_alpha_beta_elevation_latitude.R {input.table} {input.env} {input.biom} {params.out_folder}
+        """
+
+rule analysis_step_3_si:
+    input:
+        table=SAMPLE_DATA_FILTERED,
+        biom=FILTERED_BIOM
+    output:
+        si_done(DONE_3)
+    conda:
+        "envs/r_analyses/environment.yml"
+    params:
+        out_folder=os.path.dirname(si_done(DONE_3))
+    shell:
+        """
+        PERIALPINE=si Rscript scripts/3_distance_decay.R {input.table} {input.biom} {params.out_folder}
+        """
+
+rule analysis_step_4_si:
+    input:
+        table=SAMPLE_DATA_FILTERED,
+        env=ALL_DATA_CSV,
+        biom=FILTERED_BIOM_90
+    output:
+        si_done(DONE_4)
+    conda:
+        "envs/r_analyses/environment.yml"
+    params:
+        out_folder=os.path.dirname(si_done(DONE_4))
+    shell:
+        """
+        PERIALPINE=si Rscript scripts/4_variance_partitioning.R {input.table} {input.env} {input.biom} {params.out_folder}
+        """
+
+rule analysis_step_5_si:
+    input:
+        table=SAMPLE_DATA_FILTERED,
+        env=ALL_DATA_CSV,
+        biom=FILTERED_BIOM_90,
+        step4=si_done(DONE_4)                          # panel C reads the envfit results of the three-group step 4
+    output:
+        si_done(DONE_5)
+    conda:
+        "envs/r_analyses/environment.yml"
+    threads: 4
+    params:
+        out_folder=os.path.dirname(si_done(DONE_5)),
+        envfit=os.path.join(os.path.dirname(si_done(DONE_4)), "tables", "envfit_summary.csv")
+    shell:
+        """
+        PERIALPINE=si Rscript scripts/5_taxonomy.R {input.table} {input.env} {input.biom} {params.out_folder} {params.envfit}
+        """
