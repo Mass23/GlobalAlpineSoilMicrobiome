@@ -52,6 +52,7 @@ All paths hang off PROJECT_DIR (absolute), so the script can be run from anywher
 # no `from __future__` import: keeps the file usable with Snakemake's `script:` preamble too
 import json
 import logging
+import os
 import re
 import sys
 import xml.etree.ElementTree as ET
@@ -82,7 +83,10 @@ CACHE_JSONL = TMP_DIR / "chelsa_cache.jsonl"
 
 # CHELSA V2.1 object store (public S3 bucket run by WSL) and the folder of the global
 # products inside it; browsable at https://envicloud.wsl.ch
-CHELSA_BUCKET = "https://os.unil.cloud.switch.ch/chelsa02"
+# CHELSA moved the chelsa02 bucket from os.unil.cloud.switch.ch (now HTTP 403) to zhc-c.s3.cloud.switch.ch (late 2026).
+# The first host that answers a listing is used; set the environment variable CHELSA_BUCKET to force one.
+CHELSA_BUCKETS = ["https://zhc-c.s3.cloud.switch.ch/chelsa02", "https://os.unil.cloud.switch.ch/chelsa02"]
+CHELSA_BUCKET = os.environ.get("CHELSA_BUCKET", CHELSA_BUCKETS[0])
 CHELSA_PREFIX = "chelsa/global/"
 
 SSP = "ssp370"
@@ -623,8 +627,20 @@ def main() -> int:
              dict(precision.value_counts()), int(usable.sum()), int((~usable).sum()))
 
     # ---- 1+2: list the bucket and resolve every point x variable -------------
-    bucket = Bucket(CHELSA_BUCKET)
-    resolver = Resolver(Catalog(bucket))
+    hosts = [os.environ["CHELSA_BUCKET"]] if os.environ.get("CHELSA_BUCKET") else CHELSA_BUCKETS
+    resolver, errs = None, []
+    for host in hosts:
+        try:
+            bucket = Bucket(host)
+            resolver = Resolver(Catalog(bucket))
+            log.info("CHELSA bucket: %s", host)
+            break
+        except Exception as e:                  # 403 / 404 / no listing: try the next host
+            errs.append(f"{host}: {e}")
+            log.warning("CHELSA bucket %s not usable (%s), trying the next one", host, e)
+    if resolver is None:
+        raise SystemExit("No CHELSA bucket answered:\n  " + "\n  ".join(errs) +
+                         "\nFind the current host on chelsa-climate.org (download links) and set CHELSA_BUCKET=https://<host>/chelsa02")
     plans, need, need_vars = [], {}, {}
     for i in range(len(df)):
         if not usable[i]:                       # year only / unusable date: nothing to plan
