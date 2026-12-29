@@ -531,7 +531,10 @@ if (otu_mode) {
   YT <- NT * 1.04                                                                       # a small gap at the top of the circle for the ring names
   lab_f <- ct[ct$fig_group %in% top, ] %>% group_by(fig_group) %>% summarise(y = mean(ty), lab = first(.data[[rkc[rk_i]]]), .groups = "drop")
   lab_f$ang <- 90 - 360 * (lab_f$y - 0.5) / YT; lab_f$hj <- ifelse(lab_f$ang < -90, 1, 0); lab_f$ang <- ifelse(lab_f$ang < -90, lab_f$ang + 180, lab_f$ang)
-  r_a <- 6.5; r_p <- 7.1; r_b <- 7.55; r_l <- 7.9
+  r_a <- 6.5; r_p <- 7.1; r_b <- 7.55; r_l <- 7.9; r_ph <- 10.6
+  # the names of the larger phyla around the circle (outside the family names), tangential, in the phylum colour: no phylum legend
+  ph_lab <- ph_band %>% mutate(y = (ymin + ymax) / 2, n = ymax - ymin) %>% filter(n >= NT / 40)
+  ph_lab$ang <- -360 * (ph_lab$y - 0.5) / YT; ph_lab$ang <- ifelse(ph_lab$ang < -90 & ph_lab$ang > -270, ph_lab$ang + 180, ph_lab$ang)
   pT <- ggplot() +
     geom_segment(data = vseg, aes(x = x, xend = x, y = ymin, yend = ymax, colour = phy), linewidth = 0.25) +
     geom_segment(data = hseg, aes(x = x, xend = xend, y = y, yend = y, colour = phy), linewidth = ifelse(hseg$x == 5, 0.08, 0.25)) +
@@ -541,13 +544,14 @@ if (otu_mode) {
     (if (has_peri) geom_tile(data = ring[is.finite(ring$p), ], aes(x = r_p, y = y, fill = p, alpha = sp), width = 0.5, height = 1) else NULL) +
     geom_rect(data = ph_band, aes(xmin = r_b - 0.12, xmax = r_b + 0.12, ymin = ymin, ymax = ymax), fill = unname(pal_ct[ph_band$phy]), colour = NA) +
     geom_text(data = lab_f, aes(x = r_l, y = y, label = lab, angle = ang, hjust = hj), size = 2.3) +
+    geom_text(data = ph_lab, aes(x = r_ph, y = y, label = phy, angle = ang), size = 2.9, fontface = "bold", colour = unname(pal_ct[ph_lab$phy])) +
     annotate("text", x = r_a, y = NT + 0.02 * NT, label = "A", size = 2.6, fontface = "bold") +
     (if (has_peri) annotate("text", x = r_p, y = NT + 0.02 * NT, label = "P", size = 2.6, fontface = "bold") else NULL) +
-    scale_colour_manual(values = pal_ct, breaks = ph_show, name = "Phylum", guide = guide_legend(override.aes = list(linewidth = 2), ncol = 2)) +
+    scale_colour_manual(values = pal_ct, guide = "none") +
     scale_fill_gradient2(low = CFG$cols[["Lowland"]], mid = "white", high = CFG$cols[["Alpine"]], midpoint = 0, limits = c(-lim_fc, lim_fc), oob = scales::squish,
                          name = "log2 fold change vs lowland", guide = guide_colourbar(barwidth = 9, barheight = 0.6, title.position = "top", direction = "horizontal")) +
     scale_alpha_manual(values = c(`TRUE` = 1, `FALSE` = 0.3), guide = "none") +
-    scale_y_continuous(limits = c(0.5, YT + 0.5), expand = c(0, 0)) + scale_x_continuous(limits = c(-0.6, 10.2), expand = c(0, 0)) +
+    scale_y_continuous(limits = c(0.5, YT + 0.5), expand = c(0, 0)) + scale_x_continuous(limits = c(-0.6, 11.2), expand = c(0, 0)) +
     coord_polar(theta = "y", clip = "off") + theme_void(base_size = 10) +
     theme(legend.position = "bottom", legend.box = "horizontal", legend.title = element_text(size = 9), legend.text = element_text(size = 8), plot.margin = margin(18, 6, 6, 6))
   message(sprintf("Figure 5A: circular tree of the %d tested OTUs; the %d families of panel B are named", NT, nrow(lab_f)))
@@ -605,7 +609,7 @@ if (otu_mode) {
     sprintf("%d %s were tested (present in at least %.0f%% of the alpine or of the lowland samples; chloroplast, mitochondria and eukaryote OTUs removed); the figure shows the %d %s with the most tested OTUs (at least %d each; %.0f%% of the tested OTUs), the other OTUs with a %s and the OTUs without one (all the OTUs: supplementary figure and tables/family_differential_abundance.csv).",
             nrow(fam_all), UNIT_PL, 100 * CFG$min_prev, length(top), RANK_PL, CFG$fig_min_otus, 100 * mean(fam_all$fig_group %in% top), CFG$fig_rank),
     sprintf("The lineage of a %s is the most frequent lineage of its 97%% OTUs.", UNIT_SG),
-    sprintf("A: circular taxonomic tree of all the %d tested OTUs (domain, phylum, class, order, %s, OTU; branches and outer band coloured by phylum, the %d largest phyla in the legend, the others grey); rings: the log2 fold change of every OTU vs lowland from the GAMs of B (A = alpine, inner ring%s; faded: FDR >= %s); around the circle: the %s of B.", NT, CFG$fig_rank, length(ph_show), if (has_peri) "; P = perialpine, outer ring" else "", CFG$fdr, RANK_PL),
+    sprintf("A: circular taxonomic tree of all the %d tested OTUs (domain, phylum, class, order, %s, OTU; branches and outer band coloured by phylum, the larger phyla named around the circle, the %d largest in colour, the others grey); rings: the log2 fold change of every OTU vs lowland from the GAMs of B (A = alpine, inner ring%s; faded: FDR >= %s); around the circle: the %s of B.", NT, CFG$fig_rank, length(ph_show), if (has_peri) "; P = perialpine, outer ring" else "", CFG$fdr, RANK_PL),
     sprintf("B, C: rows = the %s with the most tested OTUs (their number in brackets), other %s and OTUs without one.", RANK_PL, RANK_PL),
     "B: distribution (ridgeline) of the log2 fold changes of the centred log-ratio (CLR) abundance of the OTUs, alpine minus lowland, each from one GAM per OTU (mgcv::bam) with the sequencing strategy (fixed effect), log10 sequencing depth and the share of unmapped reads (smooths), latitude and longitude (spherical spline) and a random effect of the cluster (study / place), on at most",
     CFG$max_per_cluster, sprintf("samples per cluster; points: the OTUs (blue: enriched in the alpine soils, green: in the lowland soils, FDR < %s, Benjamini-Hochberg across the OTUs; grey: not significant); numbers: the share of the OTUs of the %s enriched in the alpine / in the lowland soils; + / -: the fold changes of the %s are higher / lower than those of all the other tested OTUs (Wilcoxon test, FDR < %s across the rows). CLR values are relative to the geometric mean of the community: a fold change is relative, not absolute, hence the comparison with the other OTUs.", CFG$fdr, CFG$fig_rank, CFG$fig_rank, CFG$fdr),
