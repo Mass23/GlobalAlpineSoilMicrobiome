@@ -1,13 +1,14 @@
 # =============================================================================
 # Script 6 - Alpine specialist OTUs. Who are they (taxonomy), where are they (space), and how do they vary with the season and the soil depth (CLR abundance)?
 #
-# ALPINE SPECIALIST OTU = an OTU (not an aggregated taxon) that is (1) a niche SPECIALIST in the pooled alpine + lowland environment and (2) ALPINE: 
-#   (1) niche breadth as in script 7: the abundance-weighted variance of the environment (z-scored principal components of climate, soil and terrain) of the units where the OTU lives, against a null model
-#       that permutes the environment among the units: z <= -z_cut AND a breadth at least min_effect below the null mean;
-#   (2) at least alpine_share_min of its abundance is in alpine units (the draws have as many lowland as alpine units, so 0.5 = no preference) and this share is above chance (z of the share against the
-#       permutation of the group labels >= z_cut), and it is present in at least min_occ_alpine of the alpine units.
-#   Units: random draws as in script 4 (one sample per UNIT, Alpine / matched Lowland, n_draws); a unit is a cluster, split by mountain range (alpine) or by 5-degree cell (lowland) when it spans several regions (split_units). The calls must hold in at least min_draw_frac of the draws. The mirror image (narrow and lowland) is
-#   counted as "Lowland specialist" for contrast. OTUs rather than genera: they are the finest unit, but the most noisy: check the numbers of the log.
+# ALPINE SPECIALIST OTU = an OTU that occurs consistently and almost only in alpine soils, judged by OCCURRENCE across independent units (not by abundance, so that one study with many reads
+#   cannot make an OTU alpine). In every random draw (one sample per unit, as many lowland as alpine units), the indicator value (Dufrene & Legendre 1997) of the alpine group is
+#   IndVal = specificity x fidelity, with specificity = occ_alpine / (occ_alpine + occ_lowland) (the share of its occurrences that fall in alpine units; the groups have the same number of units) and
+#   fidelity = occ_alpine (the share of the alpine units where it occurs). An OTU is an alpine indicator in a draw when specificity >= spec_min and IndVal is above chance (permutation of the group labels
+#   within sequencing strategies, p <= p_cut). An ALPINE SPECIALIST is an alpine indicator in at least min_draw_frac of the draws, present in at least min_occ_alpine of the alpine units, and SPREAD over
+#   at least spread_clusters alpine clusters, spread_bioprojects BioProjects and spread_ranges mountain ranges (so that a single study or place cannot make a specialist). The mirror image is
+#   counted as "Lowland specialist" for contrast. NICHE BREADTH (the abundance-weighted variance of the environment of the units where the OTU lives, against a null that permutes the environment within
+#   the groups) and marginality are DESCRIPTORS of the specialists (tables), not criteria: alpine conditions are a narrow corner of the global environment, so a breadth criterion is partly circular.
 # FIGURE: A the taxonomic tree (domain > phylum > class > order > family) of the families with the most alpine specialist OTUs, with the number of specialist OTUs (and their share of the OTUs of the family;
 #   * : the family is enriched in specialists, Fisher test, FDR); B the spatial repartition: ONE DOT PER MOUNTAIN RANGE (GMBA ranges as in script 3; continents without the GMBA file) coloured by the
 #   estimated number of alpine specialist OTUs per sample, and how widespread the specialists are (the number of continents where they occur, against the other alpine OTUs); C the seasonal and the depth
@@ -61,7 +62,7 @@ results_default <- file.path(dirname(data_folder), "results")
 sample_table  <- if (length(args) >= 1) as.character(args[1]) else file.path(data_folder, "sample_data_filtered.tsv")
 env_table     <- if (length(args) >= 2) as.character(args[2]) else file.path(results_default, "all_sampled_data.csv")
 filtered_biom <- if (length(args) >= 3) as.character(args[3]) else
-  file.path(data_folder, "microbeatlas", "otuTable_soilCurated_OTU97_nextMAPrelease_filtered.biom")
+  file.path(data_folder, "microbeatlas", "otuTable_soilCurated_OTU90_nextMAPrelease_filtered.biom")
 out_folder    <- if (length(args) >= 4) as.character(args[4]) else file.path(results_default, "6_alpine_specialist_otus")
 future_csv    <- if (length(args) >= 5) as.character(args[5]) else file.path(data_folder, "chelsa_future.csv")     # CHELSA 2041-2070 / 2071-2100 climatologies (download_chelsa.py)
 
@@ -79,8 +80,10 @@ CFG <- list(
   taxonomy_file = file.path(data_folder, "microbeatlas", "taxonomy_soilCurated_OTU97_nextMAPrelease.tsv"),
   tax_rank = NULL, tax_fill = TRUE, tax_exclude = "chloroplast|mitochond|Eukaryota|Eukarya", tax_id_col = NULL, tax_lineage_col = NULL, tax_skip = 0,   # tax_rank = NULL: the OTUs themselves
   min_samples = 5, min_clusters = 5,       # an OTU must be present in at least this many samples and clusters (of the analysed ones) to be tested
-  z_cut = 1.64, min_effect = 0.10,         # narrow: z <= -z_cut and a breadth at least min_effect below the null mean
-  alpine_share_min = 0.80, min_occ_alpine = 0.05, min_draw_frac = 0.5,   # alpine: at least this share of the abundance in alpine units, present in this share of the alpine units, in this share of the draws
+  spec_min = 0.80, p_cut = 0.05,           # alpine indicator in a draw: at least this share of its occurrences in alpine units and IndVal above chance (permutation p)
+  min_occ_alpine = 0.05, min_draw_frac = 0.5,   # present in this share of the alpine units; indicator in this share of the draws
+  spread_clusters = 10, spread_bioprojects = 3, spread_ranges = 2,   # a specialist occurs in at least this many alpine clusters, BioProjects and mountain ranges
+  z_cut = 1.64, min_effect = 0.10,         # niche breadth (descriptor only): narrow = z <= -z_cut and a breadth at least min_effect below the null mean
   min_otus_family = 3, max_families = 60, n_parts = 6, pseudocount = 0.5,
   depth_unit = "auto",                      # the unit of Depth_m values that carry none: "m", "cm" or "auto" (up to 3 = m)
   gmba_path = file.path(data_folder, "GMBA"), range_level = NA, range_max_km = 50, min_range_clusters = 3,   # the mountain ranges (as in script 3); a range needs at least this many alpine clusters
@@ -89,7 +92,7 @@ CFG <- list(
   cols = c(Alpine = "#2C5F9E", Lowland = "#7A9A7E"),
   # species distribution models of the specialists (panels C-E; see section 6)
   sdm = TRUE, sdm_learners = c("glm", "lasso", "gam", "rf", "gbm", "nnet"),   # stacked by a ridge regression on their out-of-fold predictions
-  sdm_folds = 5, sdm_max_per_cluster = 10, sdm_min_presences = 20, sdm_min_clusters = 5, sdm_max_otus = 300,   # an OTU needs this many presences in this many clusters; at most sdm_max_otus (the most frequent)
+  sdm_folds = 5, sdm_max_per_cluster = 10, sdm_min_presences = 20, sdm_min_clusters = 5, sdm_min_bioprojects = 3, sdm_max_otus = 300,   # an OTU needs this many presences in this many clusters; at most sdm_max_otus (the most frequent)
   sdm_climate = c("^bio[0-9]{2}$", "^(fcf|fgd|scd)$"),                      # the climate predictors: the annual CHELSA variables, which have future layers (not the sampling-month variables)
   sdm_var_order = c("bio01", "bio12", "scd", "fgd", "bio04", "bio15", "bio05", "bio06", "bio10", "bio11", "bio17", "bio18", "bio19", "bio14", "bio13", "bio16", "bio02", "bio03", "bio07", "bio08", "bio09", "fcf"),
   sdm_max_cor = 0.8, sdm_exclude = "^elevation",                              # left out of the SDMs: elevation stands in for climate and cannot change in the projections
@@ -168,6 +171,49 @@ read_taxonomy <- function(file, otu_ids) {
   message(sprintf("  OTUs with a phylum / family / genus: %.0f%% / %.0f%% / %.0f%%; domains: %s", 100 * mean(!is.na(ranks[, 2])), 100 * mean(!is.na(ranks[, 5])), 100 * mean(!is.na(ranks[, 6])),
                   paste(head(paste0(names(sort(table(ranks[, 1]), decreasing = TRUE)), " ", sort(table(ranks[, 1]), decreasing = TRUE)), 4), collapse = ", ")))
   list(ids = id_b, ranks = ranks, raw = raw, excl = excl)
+}
+# OTUs of another level than the taxonomy file (e.g. the 90% OTUs, ids "90_123"): the taxonomy file describes the 97% OTUs and its column OTU lists, for every
+# 97% OTU, the OTUs that contain it at the other levels ("90_18586;96_71849;97_93398"). A 90% OTU gets the most frequent lineage of its 97% OTUs (weighted by SeqCount when
+# the file has it), and it is EXCLUDED (chloroplast / mitochondria / eukaryote, tax_exclude) only if most of the weight of its 97% OTUs is. read_taxonomy_auto() decides from the
+# ids of the BIOM which reader to use; both return the same structure (ids, ranks, raw, excl).
+otu_level_of <- function(ids) { pre <- sub("_.*$", "", ids[grepl("^[0-9]+_", ids)]); if (!length(pre)) return(NA_character_); names(sort(table(pre), decreasing = TRUE))[1] }
+read_taxonomy_level <- function(file, otu_ids, level) {
+  hdr <- strsplit(readLines(file, n = 1, warn = FALSE), "\t", fixed = TRUE)[[1]]; hl <- tolower(trimws(hdr))
+  need <- c(oid = "oid", otu = "otu", tax = "tax"); pos <- match(need, hl)
+  if (anyNA(pos)) { message("  the taxonomy file lacks the column(s) ", paste(need[is.na(pos)], collapse = ", "), ": the ", level, "% OTUs get no taxonomy"); return(NULL) }
+  po <- match("origtax", hl); pw <- match("seqcount", hl)
+  cc <- rep("NULL", length(hdr)); cc[na.omit(c(pos, po, pw))] <- "character"
+  tx <- read.delim(file, header = TRUE, quote = "", comment.char = "", stringsAsFactors = FALSE, colClasses = cc, fill = TRUE, na.strings = character(0), check.names = FALSE)
+  names(tx) <- tolower(names(tx))
+  tok <- regmatches(tx$otu, regexpr(paste0("(^|;)", level, "_[^;]+"), tx$otu)); has <- grepl(paste0("(^|;)", level, "_"), tx$otu)
+  parent <- rep(NA_character_, nrow(tx)); parent[has] <- sub("^;", "", tok)
+  if (!any(parent %in% otu_ids)) {                                                                 # the BIOM may write the ids differently: match by the number at the end
+    nk <- function(x) sub("^.*?([0-9]+)$", "\\1", x, perl = TRUE); bi <- match(nk(parent), nk(otu_ids)); parent <- ifelse(is.na(bi), NA_character_, otu_ids[bi])
+  }
+  ok <- !is.na(parent) & parent %in% otu_ids
+  message(sprintf("  %s%% OTUs: %d of the %d of the BIOM are the parent of at least one 97%% OTU of the taxonomy file (%d 97%% OTUs used)", level, length(unique(parent[ok])), length(otu_ids), sum(ok)))
+  if (!any(ok)) { message("  no ", level, "% OTU of the BIOM is found in the column OTU of the taxonomy file: no taxonomy"); return(NULL) }
+  w <- if (!is.na(pw)) suppressWarnings(as.numeric(tx$seqcount)) else rep(1, nrow(tx)); w[!is.finite(w) | w <= 0] <- 1
+  orig <- if (!is.na(po)) tx$origtax else rep("", nrow(tx)); flag <- if (!is.null(CFG$tax_exclude) && nzchar(CFG$tax_exclude)) grepl(CFG$tax_exclude, paste(tx$tax, orig), ignore.case = TRUE) else rep(FALSE, nrow(tx))
+  d <- data.frame(p = parent[ok], lin = tx$tax[ok], ex = paste(tx$tax[ok], orig[ok]), w = w[ok], flag = flag[ok], stringsAsFactors = FALSE)
+  agg <- d %>% group_by(p) %>% summarise(lin_top = { s <- tapply(w, lin, sum); names(s)[which.max(s)] }, share_lin = { s <- tapply(w, lin, sum); max(s) / sum(s) },
+                                         flag_share = sum(w[flag]) / sum(w), ex_major = ex[flag][which.max(c(w[flag], -Inf))[1]], ex_minor = ex[!flag][which.max(c(w[!flag], -Inf))[1]], n97 = n(), .groups = "drop") %>% rename(lin = lin_top)
+  agg$excl <- ifelse(agg$flag_share > 0.5, agg$ex_major, ifelse(is.na(agg$ex_minor), agg$lin, agg$ex_minor))
+  message(sprintf("  %s%% OTUs: median %d 97%% OTUs each; the chosen lineage holds %.0f%% of the weight of its 97%% OTUs (median); %d of them are mostly chloroplast / mitochondria / eukaryote",
+                  level, as.integer(median(agg$n97)), 100 * median(agg$share_lin), sum(agg$flag_share > 0.5)))
+  clean <- function(z) { z <- trimws(z); z <- gsub("\\[[^]]*\\]", "", z); z <- sub("\\s*\\([0-9.]+\\)$", "", z); z <- sub("^[A-Za-z]__", "", z)
+    z[!nzchar(z) | grepl("^(uncultured|unidentified|unclassified|incertae sedis|unassigned|NA|environmental sample|metagenome)", z, ignore.case = TRUE)] <- NA_character_; z }
+  parts <- strsplit(agg$lin, ";", fixed = TRUE); if (CFG$tax_skip > 0) parts <- lapply(parts, function(z) if (length(z) > CFG$tax_skip) z[-seq_len(CFG$tax_skip)] else character(0))
+  ranks <- matrix(t(vapply(parts, function(z) { z <- clean(z); length(z) <- 6; z }, character(6))), ncol = 6, dimnames = list(NULL, c("domain", "phylum", "class", "order", "family", "genus")))
+  set.seed(2); for (i in sample(nrow(agg), min(3, nrow(agg)))) message(sprintf("  example: %s (%d 97%% OTUs) -> %s", agg$p[i], agg$n97[i], paste(ifelse(is.na(ranks[i, ]), "-", ranks[i, ]), collapse = " > ")))
+  message(sprintf("  %s%% OTUs with a phylum / family / genus: %.0f%% / %.0f%% / %.0f%%", level, 100 * mean(!is.na(ranks[, 2])), 100 * mean(!is.na(ranks[, 5])), 100 * mean(!is.na(ranks[, 6]))))
+  list(ids = agg$p, ranks = ranks, raw = agg$lin, excl = agg$excl)
+}
+read_taxonomy_auto <- function(file, otu_ids) {
+  lv <- otu_level_of(otu_ids)
+  if (is.na(lv) || lv == "97") return(read_taxonomy(file, otu_ids))
+  message(sprintf("Taxonomy file %s for the %s%% OTUs of the BIOM (through the 97%% OTUs it lists)", basename(file), lv))
+  read_taxonomy_level(file, otu_ids, lv)
 }
 tax_agg <- function(tax, rank, ids, fill = CFG$tax_fill) {                                               # an indicator matrix taxa x OTUs for a rank
   rk <- if (is.numeric(rank)) rank else match(tolower(rank), c("domain", "phylum", "class", "order", "family", "genus")); if (is.na(rk)) stop("tax_rank must be domain, phylum, class, order, family or genus")
@@ -300,7 +346,7 @@ use <- c(alp_ix, low_ix, peri_ix); biom <- rbiom::read_biom(CFG$biom_file); ids 
 X <- to_sparse(biom$counts); X <- X[rownames(X) != "Unmapped", , drop = FALSE]; rm(biom); invisible(gc())
 col_of <- match(tab[[CFG$biom_id]], colnames(X))
 tax <- NULL
-if (!is.null(CFG$taxonomy_file)) { if (file.exists(CFG$taxonomy_file)) tax <- read_taxonomy(CFG$taxonomy_file, rownames(X)) else message("Taxonomy file not found (", CFG$taxonomy_file, "): the OTUs are used") }
+if (!is.null(CFG$taxonomy_file)) { if (file.exists(CFG$taxonomy_file)) tax <- read_taxonomy_auto(CFG$taxonomy_file, rownames(X)) else message("Taxonomy file not found (", CFG$taxonomy_file, "): the OTUs are used") }
 if (!is.null(tax) && !is.null(CFG$tax_exclude) && nzchar(CFG$tax_exclude)) {                              # plant / organelle DNA is not part of the soil bacterial community
   ex <- rownames(X) %in% tax$ids[grepl(CFG$tax_exclude, tax$excl, ignore.case = TRUE)]
   for (gp in c("Alpine", "Lowland")) { cols <- unique(col_of[if (gp == "Alpine") alp_ix else low_ix]); cols <- cols[!is.na(cols)]; if (!length(cols)) next
@@ -371,42 +417,57 @@ niche_otu <- function(P, X, isA, nperm, strata = NULL) {          # P: units x O
   perm_lab <- perm_in(st)                                       # the group labels: across the groups, within strategies
   obs <- rowMeans(W %*% X2 - (W %*% X)^2); sh <- as.numeric(W %*% a)
   s1 <- s2 <- h1 <- h2 <- numeric(nrow(W))
-  for (b in seq_len(nperm)) { idx <- perm_env(); v <- rowMeans(W %*% X2[idx, , drop = FALSE] - (W %*% X[idx, , drop = FALSE])^2); s1 <- s1 + v; s2 <- s2 + v^2; jdx <- perm_lab(); h <- as.numeric(W %*% a[jdx]); h1 <- h1 + h; h2 <- h2 + h^2 }
+  B <- t(P > 0) * 1; nA <- sum(isA); nL <- n - nA                                      # OTUs x units: presence
+  iv_of <- function(lab) { oa <- as.numeric(B %*% lab) / nA; ol <- as.numeric(B %*% (1 - lab)) / nL; sp <- oa / pmax(oa + ol, 1e-12); list(iv = sp * oa, sp = sp, ivl = (1 - sp) * ol) }
+  io <- iv_of(a); ge <- gl <- numeric(nrow(W))
+  for (b in seq_len(nperm)) { idx <- perm_env(); v <- rowMeans(W %*% X2[idx, , drop = FALSE] - (W %*% X[idx, , drop = FALSE])^2); s1 <- s1 + v; s2 <- s2 + v^2; jdx <- perm_lab(); h <- as.numeric(W %*% a[jdx]); h1 <- h1 + h; h2 <- h2 + h^2; ivp <- iv_of(a[jdx]); ge <- ge + (ivp$iv >= io$iv); gl <- gl + (ivp$ivl >= io$ivl) }
   mu <- s1 / nperm; hm <- h1 / nperm
   list(z = (obs - mu) / sqrt(pmax(s2 / nperm - mu^2, 1e-12)), ratio = obs / pmax(mu, 1e-12), share = sh, z_share = (sh - hm) / sqrt(pmax(h2 / nperm - hm^2, 1e-12)),
-       marginality = sqrt(rowSums((W %*% X)^2) / ncol(X)), occ_alp = colMeans(P[isA, , drop = FALSE] > 0), occ_low = colMeans(P[!isA, , drop = FALSE] > 0))
+       marginality = sqrt(rowSums((W %*% X)^2) / ncol(X)), indval = io$iv, spec = io$sp, p_iv = (ge + 1) / (nperm + 1), p_ivl = (gl + 1) / (nperm + 1), occ_alp = colMeans(P[isA, , drop = FALSE] > 0), occ_low = colMeans(P[!isA, , drop = FALSE] > 0))
 }
 res <- list(); t0 <- Sys.time(); message(sprintf("Niche breadth of %d OTUs in %d draws (%d permutations) ...", length(taxa), CFG$n_draws, CFG$nperm))
 for (r in seq_len(CFG$n_draws)) {
   a <- draw_alpine(); l <- draw_lowland(); u <- unit_data(c(a, l)); sets <- lapply(u$Z, env_pcs, cap = CFG$pcs_max); sets <- sets[!vapply(sets, is.null, TRUE)]; X <- do.call(cbind, lapply(sets, scale))
   nz <- niche_otu(u$P, X, u$idx %in% a, CFG$nperm, strat_tab[u$idx])
-  res[[r]] <- data.frame(draw = r, otu = colnames(u$P), z = nz$z, ratio = nz$ratio, share = nz$share, z_share = nz$z_share, marg = nz$marginality, occ_alp = nz$occ_alp, occ_low = nz$occ_low, stringsAsFactors = FALSE)
+  res[[r]] <- data.frame(draw = r, otu = colnames(u$P), z = nz$z, ratio = nz$ratio, share = nz$share, z_share = nz$z_share, marg = nz$marginality, indval = nz$indval, spec = nz$spec, p_iv = nz$p_iv, p_ivl = nz$p_ivl, occ_alp = nz$occ_alp, occ_low = nz$occ_low, stringsAsFactors = FALSE)
   if (r == 1 || r %% 5 == 0 || r == CFG$n_draws) message(sprintf("  draw %d of %d (%.1f min)", r, CFG$n_draws, as.numeric(difftime(Sys.time(), t0, units = "mins"))))
 }
 res <- bind_rows(res); res <- res[is.finite(res$z) & is.finite(res$share), ]
 res$narrow <- res$z <= -CFG$z_cut & res$ratio <= 1 - CFG$min_effect
-res$alp_spec <- res$narrow & res$share >= CFG$alpine_share_min & res$z_share >= CFG$z_cut; res$low_spec <- res$narrow & res$share <= 1 - CFG$alpine_share_min & res$z_share <= -CFG$z_cut
-otu <- res %>% group_by(otu) %>% summarise(draws = n(), z_breadth = mean(z), breadth_ratio = mean(ratio), share_alpine = mean(share), z_share = mean(z_share), marginality = mean(marg), occ_alpine = mean(occ_alp), occ_lowland = mean(occ_low),
+res$alp_spec <- res$spec >= CFG$spec_min & res$p_iv <= CFG$p_cut & res$occ_alp > 0
+res$low_spec <- res$spec <= 1 - CFG$spec_min & res$p_ivl <= CFG$p_cut & res$occ_low > 0   # lowland mirror (lowland IndVal, same test)
+otu <- res %>% group_by(otu) %>% summarise(draws = n(), z_breadth = mean(z), breadth_ratio = mean(ratio), share_alpine = mean(share), z_share = mean(z_share), marginality = mean(marg), indval = mean(indval), specificity = mean(spec), p_indval = median(p_iv), occ_alpine = mean(occ_alp), occ_lowland = mean(occ_low),
                                            frac_alpine_specialist = mean(alp_spec), frac_lowland_specialist = mean(low_spec), frac_narrow = mean(narrow), .groups = "drop") %>% as.data.frame()
 enough <- otu$draws >= CFG$n_draws / 2
-otu$category <- ifelse(enough & otu$frac_alpine_specialist >= CFG$min_draw_frac & otu$occ_alpine >= CFG$min_occ_alpine, "Alpine specialist",
-                ifelse(enough & otu$frac_lowland_specialist >= CFG$min_draw_frac & otu$occ_lowland >= CFG$min_occ_alpine, "Lowland specialist", ifelse(enough & otu$frac_narrow >= CFG$min_draw_frac, "Other specialist", "Not specialist")))
+# SPREAD of every OTU over the alpine samples (all of them, not the draws): distinct clusters, BioProjects and mountain ranges where it occurs
+bp_all <- if ("bioproject" %in% names(tab)) as.character(tab$bioproject) else rep(NA_character_, nrow(tab)); nob <- is.na(bp_all) | !nzchar(bp_all); bp_all[nob] <- paste0("cl_", cl_all[nob])
+ind_mat <- function(f) { f <- factor(f); Matrix::sparseMatrix(i = seq_along(f), j = as.integer(f), x = 1, dims = c(length(f), nlevels(f))) }
+Pa <- (Prel[match(otu$otu, rownames(Prel)), col_of[alp_ix], drop = FALSE] > 0) * 1
+rg_a <- rng_tab[alp_ix]; in_rg <- !is.na(rg_a) & rg_a != "Other"
+otu$alpine_clusters_n <- Matrix::rowSums((Pa %*% ind_mat(cl_all[alp_ix])) > 0); otu$alpine_bioprojects_n <- Matrix::rowSums((Pa %*% ind_mat(bp_all[alp_ix])) > 0)
+otu$alpine_ranges_n <- if (any(in_rg)) Matrix::rowSums((Pa[, in_rg, drop = FALSE] %*% ind_mat(rg_a[in_rg])) > 0) else 0L; rm(Pa)
+spread_ok <- function(cl = CFG$spread_clusters, bp = CFG$spread_bioprojects, rg = CFG$spread_ranges) otu$alpine_clusters_n >= cl & otu$alpine_bioprojects_n >= bp & otu$alpine_ranges_n >= rg
+otu$category <- ifelse(enough & otu$frac_alpine_specialist >= CFG$min_draw_frac & otu$occ_alpine >= CFG$min_occ_alpine & spread_ok(), "Alpine specialist",
+                ifelse(enough & otu$frac_lowland_specialist >= CFG$min_draw_frac & otu$occ_lowland >= CFG$min_occ_alpine, "Lowland specialist", "Not specialist"))
+eligible <- enough & otu$occ_alpine >= CFG$min_occ_alpine & spread_ok()
+message(sprintf("Alpine specialists: %d of %d OTUs eligible (present in >= %.0f%% of the alpine units and in >= %d alpine clusters, %d BioProjects, %d mountain ranges); of %d OTUs tested",
+                sum(otu$category == "Alpine specialist"), sum(eligible), 100 * CFG$min_occ_alpine, CFG$spread_clusters, CFG$spread_bioprojects, CFG$spread_ranges, nrow(otu)))
 R6 <- tax$ranks[match(otu$otu, tax$ids), seq_len(6), drop = FALSE]; R6[is.na(R6)] <- ""; rk_names <- c("domain", "phylum", "class", "order", "family", "genus"); for (k in 1:6) otu[[rk_names[k]]] <- R6[, k]
 write.csv(otu, out_t("otu_niche_breadth.csv"), row.names = FALSE)
-# sensitivity of the number of alpine specialists to the thresholds (the definition itself is fixed before looking: z_cut, min_effect, alpine_share_min, min_draw_frac)
-sens <- expand.grid(z_cut = c(1.28, 1.64, 1.96), min_effect = c(0, 0.05, 0.10), alpine_share_min = c(0.7, 0.8, 0.9), min_draw_frac = c(0.3, 0.5))
-sens$n_alpine_specialists <- apply(sens, 1, function(g) { nr <- res$z <= -g[["z_cut"]] & res$ratio <= 1 - g[["min_effect"]]; as_ <- nr & res$share >= g[["alpine_share_min"]] & res$z_share >= g[["z_cut"]]
-  fr <- tapply(as_, res$otu, mean); ok <- names(fr)[fr >= g[["min_draw_frac"]]]; sum(otu$otu %in% ok & enough & otu$occ_alpine >= CFG$min_occ_alpine) })
-sens$used <- sens$z_cut == CFG$z_cut & sens$min_effect == CFG$min_effect & sens$alpine_share_min == CFG$alpine_share_min & sens$min_draw_frac == CFG$min_draw_frac
+# sensitivity of the number of alpine specialists to the thresholds (the definition itself is fixed before looking: spec_min, p_cut, min_draw_frac, spread_clusters)
+sens <- expand.grid(spec_min = c(0.7, 0.8, 0.9), p_cut = c(0.01, 0.05), min_draw_frac = c(0.3, 0.5, 0.7), spread_clusters = c(5, 10, 20))
+sens$n_alpine_specialists <- apply(sens, 1, function(g) { as_ <- res$spec >= g[["spec_min"]] & res$p_iv <= g[["p_cut"]] & res$occ_alp > 0
+  fr <- tapply(as_, res$otu, mean); ok <- names(fr)[fr >= g[["min_draw_frac"]]]; sum(otu$otu %in% ok & enough & otu$occ_alpine >= CFG$min_occ_alpine & spread_ok(cl = g[["spread_clusters"]])) })
+sens$used <- sens$spec_min == CFG$spec_min & sens$p_cut == CFG$p_cut & sens$min_draw_frac == CFG$min_draw_frac & sens$spread_clusters == CFG$spread_clusters
 write.csv(sens, out_t("specialist_threshold_sensitivity.csv"), row.names = FALSE)
 message(sprintf("  threshold sensitivity (tables/specialist_threshold_sensitivity.csv): %d to %d alpine specialists over %d settings; used: %s", min(sens$n_alpine_specialists), max(sens$n_alpine_specialists), nrow(sens), if (any(sens$used)) sens$n_alpine_specialists[sens$used] else "not in the grid"))
-ct <- table(otu$category); message(sprintf("%d OTUs tested: %s", nrow(otu), paste(sprintf("%s %d (%.1f%%)", names(ct), as.integer(ct), 100 * as.integer(ct) / nrow(otu)), collapse = ", ")))
+message(sprintf("  eligible pool (the denominator to report): %d OTUs", sum(eligible))); ct <- table(otu$category); message(sprintf("%d OTUs tested: %s", nrow(otu), paste(sprintf("%s %d (%.1f%%)", names(ct), as.integer(ct), 100 * as.integer(ct) / nrow(otu)), collapse = ", ")))
 spec <- otu[otu$category == "Alpine specialist", ]; if (nrow(spec) < 5) stop("fewer than 5 alpine specialist OTUs: the figure needs more (check the criteria and the numbers above)")
 message(sprintf("  alpine specialists: median share of the abundance in alpine units %.2f, present in a median of %.0f%% of the alpine units; phyla: %s", median(spec$share_alpine), 100 * median(spec$occ_alpine),
                 paste(head(sprintf("%s %d", names(sort(table(ifelse(nzchar(spec$phylum), spec$phylum, "(no phylum)")), decreasing = TRUE)), as.integer(sort(table(ifelse(nzchar(spec$phylum), spec$phylum, "(no phylum)")), decreasing = TRUE))), 6), collapse = ", ")))
 
 ## ---- 4. Panel A: the taxonomy of the specialists ----------------------------------------------------------------------------------------------------------
-tested <- otu[otu$category %in% c("Alpine specialist", "Lowland specialist", "Other specialist", "Not specialist"), ]; tested$is_spec <- tested$category == "Alpine specialist"
+tested <- otu[eligible, ]; tested$is_spec <- tested$category == "Alpine specialist"   # enrichment relative to the eligible pool (OTUs that could have qualified)
 fam_lab <- ifelse(nzchar(tested$family), paste(tested$domain, tested$phylum, tested$class, tested$order, tested$family, sep = ";"), NA_character_)
 fe <- tested[!is.na(fam_lab), ] %>% mutate(fam = fam_lab[!is.na(fam_lab)]) %>% group_by(fam, domain, phylum, class, order, family) %>% summarise(n_spec = sum(is_spec), n_otus = n(), .groups = "drop") %>% as.data.frame()
 tot_s <- sum(fe$n_spec); tot_o <- sum(fe$n_otus); fe$share <- fe$n_spec / fe$n_otus
@@ -463,7 +524,7 @@ message(sprintf("Panel B: mean share of the reads from alpine specialists: alpin
 alp_c <- sort(unique(cl_all[alp_ix])); isa_s <- which(is_alp[an_ix]); Wa <- Matrix::sparseMatrix(i = isa_s, j = match(cl_all[an_ix][isa_s], alp_c), x = 1, dims = c(length(an_ix), length(alp_c)))      # samples x alpine clusters
 cont_s <- factor(dat_s$continent[isa_s]); cm <- Matrix::sparseMatrix(i = isa_s, j = as.integer(cont_s), x = 1, dims = c(length(an_ix), nlevels(cont_s)))      # samples x continents (the continent of the sample itself)
 n_cont <- function(rows) { Pb <- Prel[rows, cols_all, drop = FALSE] > 0; list(clusters = Matrix::rowSums((Pb %*% Wa) > 0), continents = Matrix::rowSums((Pb %*% cm) > 0)) }
-ns <- n_cont(sp_rows); oth <- otu[otu$category == "Not specialist" & otu$occ_alpine >= CFG$min_occ_alpine, ]; no <- n_cont(match(oth$otu, rownames(Prel)))
+ns <- n_cont(sp_rows); oth <- otu[eligible & otu$category != "Alpine specialist", ]; no <- n_cont(match(oth$otu, rownames(Prel)))
 cont_tab <- bind_rows(data.frame(set = "Alpine specialists", continents = ns$continents), data.frame(set = "Other alpine OTUs", continents = no$continents)); cont_tab$continents <- pmin(cont_tab$continents, 4)
 cont_sum <- cont_tab %>% count(set, continents) %>% group_by(set) %>% mutate(share = n / sum(n)) %>% ungroup() %>% as.data.frame(); write.csv(cont_sum, out_t("continent_occupancy.csv"), row.names = FALSE)
 spec$alpine_clusters <- as.integer(ns$clusters); spec$continents <- as.integer(ns$continents); write.csv(spec, out_t("alpine_specialist_otus.csv"), row.names = FALSE)
@@ -623,9 +684,12 @@ if (sdm_on) {
   # presence of every specialist in the SDM samples (raw counts > 0)
   Pres <- Xcnt[match(spec$otu, rownames(Xcnt)), col_of[s_ix], drop = FALSE] > 0
   npres <- Matrix::rowSums(Pres); ncl <- vapply(seq_len(nrow(Pres)), function(i) length(unique(cl_all[s_ix][as.logical(Pres[i, ])])), 1L)
-  sdm_otus <- which(npres >= CFG$sdm_min_presences & ncl >= CFG$sdm_min_clusters & npres <= length(s_ix) - CFG$sdm_min_presences)
+  bp_s <- if ("bioproject" %in% names(tab)) as.character(tab$bioproject[s_ix]) else rep(NA_character_, length(s_ix))
+  bp_s[is.na(bp_s) | !nzchar(bp_s)] <- paste0("cl_", cl_all[s_ix][is.na(bp_s) | !nzchar(bp_s)])            # no BioProject: its cluster stands in
+  nbp <- vapply(seq_len(nrow(Pres)), function(i) length(unique(bp_s[as.logical(Pres[i, ])])), 1L)            # distinct BioProjects (studies) where the OTU occurs
+  sdm_otus <- which(npres >= CFG$sdm_min_presences & ncl >= CFG$sdm_min_clusters & nbp >= CFG$sdm_min_bioprojects & npres <= length(s_ix) - CFG$sdm_min_presences)
   if (length(sdm_otus) > CFG$sdm_max_otus) sdm_otus <- sdm_otus[order(-npres[sdm_otus])][seq_len(CFG$sdm_max_otus)]
-  message(sprintf("SDMs: %d of %d specialists have at least %d presences in at least %d clusters", length(sdm_otus), nrow(spec), CFG$sdm_min_presences, CFG$sdm_min_clusters))
+  message(sprintf("SDMs: %d of %d specialists have at least %d presences in at least %d clusters and %d BioProjects", length(sdm_otus), nrow(spec), CFG$sdm_min_presences, CFG$sdm_min_clusters, CFG$sdm_min_bioprojects))
   sdm_on <- length(sdm_otus) >= 1
 }
 
@@ -846,19 +910,19 @@ circ_tree <- function() {
 pA <- circ_tree()
 # Figure 6
 sc_txt <- function(x) { x <- sub("ssp126", "SSP1-2.6", x); x <- sub("ssp370", "SSP3-7.0", x); sub("ssp585", "SSP5-8.5", x) }
-sdm_cap <- if (sdm_on) sprintf(paste0("C-E: species distribution models of the %d specialists with at least %d presences in %d clusters (presence / absence in %d alpine and lowland samples, at most %d per cluster, each cluster weighted equally; predictors: %d climate (CHELSA annual variables), soil and terrain variables (elevation left out: it stands in for climate and cannot change in the projections) after a correlation filter, |r| <= %.1f; log10 sequencing depth and the sequencing strategy as detection covariates, predictions at the median alpine depth and the amplicon strategy). ",
+sdm_cap <- if (sdm_on) sprintf(paste0("C-E: species distribution models of the %d specialists with at least %d presences in %d clusters and %d BioProjects (presence / absence in %d alpine and lowland samples, at most %d per cluster, each cluster weighted equally; predictors: %d climate (CHELSA annual variables), soil and terrain variables (elevation left out: it stands in for climate and cannot change in the projections) after a correlation filter, |r| <= %.1f; log10 sequencing depth and the sequencing strategy as detection covariates, predictions at the median alpine depth and the amplicon strategy). ",
   "Learners: %s, stacked by a ridge regression with non-negative weights on the logit of their out-of-fold predictions; %d-fold spatial-block cross-validation (blocks: mountain ranges for alpine samples, 5-degree cells for lowland samples). Stacked AUC out of fold: median %.2f; %d models with AUC >= %.2f are shown%s. ",
   "C: permutation importance (drop of the AUC when a variable is shuffled, as %% of the model's total), mean over the specialists of each phylum (number of OTUs in brackets). ",
   "D: response curves (partial dependence of the stack over the alpine samples, relative to each OTU's maximum; grey: OTUs, black: median) of the %d most important variables; dots: 250 alpine sites placed on the median curve, bars underneath: their interquartile range and median, today%s. ",
   "E: %s"),
-  nrow(sdm_tab), CFG$sdm_min_presences, CFG$sdm_min_clusters, length(s_ix), CFG$sdm_max_per_cluster, sum(v_set == "Climate"), CFG$sdm_max_cor, paste(CFG$sdm_learners, collapse = ", "), CFG$sdm_folds,
+  nrow(sdm_tab), CFG$sdm_min_presences, CFG$sdm_min_clusters, CFG$sdm_min_bioprojects, length(s_ix), CFG$sdm_max_per_cluster, sum(v_set == "Climate"), CFG$sdm_max_cor, paste(CFG$sdm_learners, collapse = ", "), CFG$sdm_folds,
   median(sdm_tab$auc_stack_cv, na.rm = TRUE), length(good_otu), CFG$sdm_min_auc, if (sdm_weak) " (none reached the threshold: all models are shown)" else "", length(vD),
   if (length(fut_sets)) paste0(" and under ", paste(sc_txt(intersect(CFG$sdm_show_scen, names(fut_sets))), collapse = " and "), " (soil and terrain unchanged)") else "",
   if (!is.null(pE)) "projected change in suitability (stack) between today and the CHELSA v2.1 climatologies (median of 5 GCMs: GFDL-ESM4, IPSL-CM6A-LR, MPI-ESM1-2-HR, MRI-ESM2-0, UKESM1-0-LL) of 2041-2070 and 2071-2100, soil and terrain held at today's values, as log2(future / today suitability, +0.01), median over the alpine samples where each OTU occurs today; one dot per OTU (colours: phyla as in A); numbers: share of the OTUs declining, with a two-sided sign test (*** p < 0.001, ** p < 0.01, * p < 0.05; per phylum: tables/sdm_projection_sign_tests.csv); alpine sites whose future climate lies outside the range of the training data are left out (tables/sdm_projections.csv). A soil organic carbon what-if (-20% / +20%) is in tables/sdm_soc_whatif.csv." else "no future climate file: no projections.") else ""
-cap <- sprintf(paste0("Figure 6. Alpine specialist OTUs (%d of %d tested OTUs). Specialist: the niche breadth in the pooled alpine + lowland environment (abundance-weighted variance of z-scored climate, soil and terrain principal components of the units) is narrower than a permutation null that permutes the environment within the alpine and within the lowland units (and within sequencing strategies: an OTU is narrow only if narrower than random units of its own group; z <= -%.2f and at least %.0f%% below the null mean) and at least %.0f%% of the abundance is in alpine units, above chance (random draws of one sample per unit, a cluster split by mountain range or 5-degree cell, %d draws, calls in at least %.0f%% of them). ",
+cap <- sprintf(paste0("Figure 6. Alpine specialist OTUs (%d of %d eligible OTUs, i.e. present in at least %.0f%% of the alpine units and in at least %d alpine clusters, %d BioProjects and %d mountain ranges). Specialist: an alpine indicator by occurrence (random draws of one sample per unit, a cluster split by mountain range or 5-degree cell, as many lowland as alpine units, %d draws): at least %.0f%% of its occurrences in alpine units and an indicator value (specificity x fidelity; Dufrene & Legendre 1997) above chance (permutation of the group labels within sequencing strategies, p <= %.2f), in at least %.0f%% of the draws; niche breadth and marginality are given in tables/otu_niche_breadth.csv. ",
                       "A: circular taxonomic tree of all %d alpine specialist OTUs (domain, phylum, class, order, family, OTU; branches and outer band coloured by phylum, phyla named around the circle); ring: the projected log2 change of suitability of each OTU (E, %s; grey: not modelled); around the circle: the classes (number of specialists; * enriched in specialists relative to all tested OTUs, one-sided Fisher test, FDR < 0.05; tables/class_enrichment.csv, family level: tables/family_enrichment.csv). ",
                       "B: one dot per mountain range (colour: the estimated number of alpine specialist OTUs per sample at the same sequencing depth, share of unmapped reads and sequencing strategy (amplicon); size: number of clusters; grey open circle: a range with too few clusters, i.e. independent studies, for an estimate) and the number of continents where the OTUs occur (alpine specialists vs the other alpine OTUs). B, right: the estimated number of alpine specialist OTUs per sample for every mountain range with at least a few clusters (number of clusters and the mean share of the reads from specialists over all samples in brackets; filled: expected number at the median alpine sequencing depth and share of unmapped reads, for the most frequent sequencing strategy, from a negative binomial GAM with a random cluster effect, 95%% interval; open: raw mean; green: lowland reference, non-alpine samples more than 20 km from an alpine area; the perialpine reference, within 20 km, is in the tables). Season and soil depth: Supplementary Figure. "),
-               nrow(spec), nrow(otu), CFG$z_cut, 100 * CFG$min_effect, 100 * CFG$alpine_share_min, CFG$n_draws, 100 * CFG$min_draw_frac, nrow(spec), sc_txt(CFG$sdm_proj_show))
+               nrow(spec), sum(eligible), 100 * CFG$min_occ_alpine, CFG$spread_clusters, CFG$spread_bioprojects, CFG$spread_ranges, CFG$n_draws, 100 * CFG$spec_min, CFG$p_cut, 100 * CFG$min_draw_frac, nrow(spec), sc_txt(CFG$sdm_proj_show))
 cap <- paste0(cap, gsub("%", "%%", sdm_cap, fixed = TRUE)); cap <- gsub("%%", "%", cap, fixed = TRUE)
 cl_ <- strwrap(cap, 250); H <- 12
 # the right block: 12 equal columns; top row: the map (6), the continents (2) and the mountain ranges (4); bottom row: importance (4), response curves (5), projections (3)

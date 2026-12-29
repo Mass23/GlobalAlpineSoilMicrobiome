@@ -268,11 +268,11 @@ box_card <- function(b) {
   rg_txt <- paste(wr(rg), collapse = "\n")
   num <- sprintf("%s alpine (%d clusters)  \u00b7  %s lowland", format(b$n_alp, big.mark = ","), b$n_cl, format(b$n_low, big.mark = ","))
   ggplot() +
-    annotate("text", x = 0.03, y = 0.88, label = b$continent, hjust = 0, fontface = "bold", size = 3.6) +
-    annotate("text", x = 0.97, y = 0.88, label = num, hjust = 1, size = 2.9, colour = "grey20") +
-    geom_rect(data = bar, aes(xmin = x0, xmax = x1, ymin = 0.52, ymax = 0.72), fill = bar$fill, colour = "white", linewidth = 0.3) +
-    geom_text(data = bar[nzchar(bar$lab), ], aes(x = (x0 + x1) / 2, y = 0.62, label = lab), size = 2.6, colour = "white", fontface = "bold") +
-    annotate("text", x = 0.03, y = 0.43, label = rg_txt, hjust = 0, vjust = 1, size = 2.7, lineheight = 1.0, colour = "grey15") +
+    annotate("text", x = 0.03, y = 0.89, label = b$continent, hjust = 0, fontface = "bold", size = 3.6) +            # title and numbers on separate lines: no overlap
+    annotate("text", x = 0.03, y = 0.73, label = num, hjust = 0, size = 2.8, colour = "grey20") +
+    geom_rect(data = bar, aes(xmin = x0, xmax = x1, ymin = 0.44, ymax = 0.61), fill = bar$fill, colour = "white", linewidth = 0.3) +
+    geom_text(data = bar[nzchar(bar$lab), ], aes(x = (x0 + x1) / 2, y = 0.525, label = lab), size = 2.6, colour = "white", fontface = "bold") +
+    annotate("text", x = 0.03, y = 0.37, label = rg_txt, hjust = 0, vjust = 1, size = 2.7, lineheight = 1.0, colour = "grey15") +
     scale_x_continuous(limits = c(0, 1), expand = c(0, 0)) + scale_y_continuous(limits = c(0, 1), expand = c(0, 0)) +
     theme_void() + theme(plot.background = element_rect(fill = "white", colour = "grey55", linewidth = 0.4), plot.margin = margin(1, 1, 1, 1))
 }
@@ -461,7 +461,7 @@ pB <- ggplot() +
   (if (CFG$log_y) scale_y_log10(breaks = c(10, 30, 100, 300, 1000, 3000)) else NULL) +
   coord_cartesian(xlim = c(900, CFG$depth_xmax), ylim = quantile(dm$richness, c(0.001, 0.999))) +
   labs(tag = "B", x = "Sequencing depth (mapped reads)", y = "Observed OTUs",
-       subtitle = sprintf("GAM fit (95%% CI), adjusted for space and sequencing strategy (%s)", tolower(str_ref))) +
+       subtitle = sprintf("GAM fit (95%% CI), adjusted for space\nand sequencing strategy (%s)", tolower(str_ref))) +
   theme_fig
 
 ## ---- 5. Panel C: boxplots and Wilcoxon tests ------------------------------------------------
@@ -482,7 +482,7 @@ wil <- long %>% group_by(metric) %>% group_modify(~ bind_rows(lapply(NONLOW, fun
   x <- .x$value[.x$Alpine == lev]; y <- .x$value[.x$Alpine == "Lowland"]
   w <- suppressWarnings(wilcox.test(x, y, exact = FALSE))
   data.frame(group = lev, n_group = length(x), n_lowland = length(y), W = unname(w$statistic), p = w$p.value,
-             cliffs_delta = 2 * unname(w$statistic) / (length(x) * length(y)) - 1,
+             cliffs_delta = 2 * unname(w$statistic) / (as.numeric(length(x)) * as.numeric(length(y))) - 1,   # as.numeric: n1 * n2 overflows the integer range
              median_group = median(x), median_lowland = median(y))
 }))) %>% ungroup()
 write.csv(wil, file.path(out_folder, "fig1_panelC_wilcoxon.csv"), row.names = FALSE)
@@ -604,7 +604,7 @@ pE <- ggplot(att_tab, aes(pct, model, colour = group)) +
   scale_colour_manual(values = CFG$cols, name = NULL, breaks = NONLOW) +
   facet_wrap(~response, ncol = 1, scales = "free_x") +
   scale_x_continuous(expand = expansion(mult = c(0.05, 0.3))) +
-  labs(tag = "E", x = "Group vs the same samples as lowland (%, 95% CI)", y = NULL,
+  labs(tag = "E", x = "Difference from the same samples as lowland\n(%, 95% CI)", y = NULL,
        subtitle = "Stars: differs from 0") +
   theme_fig + theme(strip.text = element_text(size = 9), legend.position = if (length(NONLOW) > 1) "bottom" else "none")
 

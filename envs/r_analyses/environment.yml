@@ -38,3 +38,8 @@ dependencies:
   # umap (script 3) and partial SVD of the composition (scripts 3 and 4)
   - r-uwot
   - r-rspectra
+
+  - r-ranger
+  - r-glmnet
+  - r-gbm
+  - r-nnet
